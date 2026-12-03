@@ -245,7 +245,8 @@ CONTAINS
       ! CINDY 
       CALL section_vals_val_get(tidft_pcg_optimizer_section, "PREC_WEIGHT_OVERLAP", &
                                 r_val=tidft_env%weight_alpha_prec)
-
+      CALL section_vals_val_get(tidft_pcg_optimizer_section, "PRECONDITIONER_PENALTY", &
+                                l_val=tidft_env%prec_penalty)
       penalty_section => section_vals_get_subs_vals(tidft_section, "PENALTY")
 
       CALL section_vals_val_get(penalty_section, &

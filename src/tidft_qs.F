@@ -592,7 +592,9 @@ CONTAINS
 
       ! set the new density matrix
       DO ispin = 1, nspins
-         CALL dbcsr_copy(rho_ao(ispin)%matrix, matrix_p(ispin))
+         !CALL dbcsr_copy(rho_ao(ispin)%matrix, matrix_p(ispin))
+         !aeph: EPS filter drops blocks of the density matrix
+         CALL dbcsr_copy(rho_ao(ispin)%matrix, matrix_p(ispin),keep_sparsity=.TRUE.) !aeph: missing block are set to zero
       END DO
       CALL qs_rho_update_rho(rho, qs_env=qs_env)
       CALL qs_ks_did_change(qs_env%ks_env, rho_changed=.TRUE.)

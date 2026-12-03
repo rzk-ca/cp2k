@@ -224,6 +224,15 @@ MODULE tidft_types
 
       ! CINDY add weight alpha for modified QHQ_S prec
       REAL(KIND=dp)                                      :: weight_alpha_prec
+      ! aeph: penalty preconditioner : u_J, Y_J = P0^-1 u_J, W^-1, C^-1
+      LOGICAL                                            :: prec_penalty = .FALSE.
+      LOGICAL                                            :: pp_capture = .FALSE., &
+                                                            pp_have_u = .FALSE., &
+                                                            pp_ready = .FALSE.
+      INTEGER                                            :: pp_m = 0, pp_state = 0
+      INTEGER, DIMENSION(3)                              :: pp_ncols = 0
+      TYPE(dbcsr_type), DIMENSION(:,:), ALLOCATABLE      :: mat_pp_u, mat_pp_y
+      REAL(KIND=dp), DIMENSION(:,:), ALLOCATABLE         :: pp_winv, pp_cinv
 
       !!!!!!!!!!!!!!!!!!!!!!!
       !!!!!! MATRICES !!!!!!!

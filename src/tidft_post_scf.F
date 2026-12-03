@@ -159,7 +159,7 @@ CONTAINS
       CHARACTER(LEN=*), PARAMETER :: routineN = 'tidft_postprocess'
 
       REAL(kind=dp), DIMENSION(3)                        :: reference_point
-      TYPE(dbcsr_p_type), DIMENSION(:), POINTER          :: dipole_ao_xyz
+      TYPE(dbcsr_p_type), DIMENSION(:), POINTER          :: dipole_ao_xyz, matrix_s
       INTEGER                                            :: unit_nr
       CHARACTER(len=2)                                   :: lsd_str
       CHARACTER(len=20)                                  :: mult_str
@@ -197,12 +197,16 @@ CONTAINS
       IF (tidft_env%triplet_correction) ndets = 2
 
       ! compute components of the dipole operator in the length form
-      NULLIFY (dipole_ao_xyz)
+      !aeph: Final QS overlap filters by EPS_FILTER, rRc_xyz_ao should use original matrices template
+      NULLIFY (dipole_ao_xyz, matrix_s)
+      CALL get_qs_env(qs_env, matrix_s=matrix_s)
       CALL dbcsr_allocate_matrix_set(dipole_ao_xyz, nderivs)
 
       DO ideriv = 1, nderivs
          CALL dbcsr_init_p(dipole_ao_xyz(ideriv)%matrix)
-         CALL dbcsr_copy(dipole_ao_xyz(ideriv)%matrix, tidft_env%mat_s)
+         !CALL dbcsr_copy(dipole_ao_xyz(ideriv)%matrix, tidft_env%mat_s)
+         CALL dbcsr_copy(dipole_ao_xyz(ideriv)%matrix, matrix_s(1)%matrix) !was tidft_env%mat_s
+         CALL dbcsr_set(dipole_ao_xyz(ideriv)%matrix, 0.0_dp) ! aeph: otherwise the operator is r + S
       END DO
 
       !CALL get_reference_point( &

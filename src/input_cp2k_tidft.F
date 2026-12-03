@@ -335,7 +335,12 @@ CONTAINS
                      usage="PREC_WEIGHT_OVERLAP 0.6", default_r_val=0.5_dp)
          CALL section_add_keyword(section, keyword)
          CALL keyword_release(keyword)
-
+         CALL keyword_create(keyword, __LOCATION__, name="PRECONDITIONER_PENALTY", &
+                               description="Use a preconditioner that includes the penalty term.", &
+                              usage="PRECONDITIONER_PENALTY .TRUE.", default_l_val=.FALSE., &
+                                          lone_keyword_l_val=.TRUE.)
+         CALL section_add_keyword(section, keyword)
+         CALL keyword_release(keyword)
          CALL keyword_create(keyword, __LOCATION__, name="MAX_ITER_OUTER_LOOP", &
                              description="Maximum number of iterations in the outer loop. "// &
                              "Use the outer loop to update the preconditioner and reset the conjugator. "// &
