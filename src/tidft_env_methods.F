@@ -243,6 +243,13 @@ CONTAINS
                                 r_val=tidft_env%interstate_nonorthogonality_penalty_coeff)
       tidft_env%interstate_nonorthogonality_penalty_coeff = &
          ABS(tidft_env%interstate_nonorthogonality_penalty_coeff)
+      ! The multipliers are updated in steps proportional to the penalty strength, so they
+      ! would never change with a zero strength, and the gradient of the multiplier term
+      ! is folded into a factor that divides by the strength
+      IF (tidft_env%multiplier_component .AND. &
+          tidft_env%interstate_nonorthogonality_penalty_coeff .LE. 0.0_dp) THEN
+         CPABORT("MULTIPLIER_COMPONENT requires a positive INTERSTATE_NON_PENALTY_STRENGTH")
+      ENDIF
       CALL section_vals_val_get(penalty_section, &
                                 "INTRASTATE_NON_PENALTY_STRENGTH", &
                                 r_val=tidft_env%intrastate_penalty_coeff)

@@ -1785,8 +1785,7 @@ CONTAINS
             - tidft_env%interstate_nonorthogonality_penalty_coeff * LOG(tidft_env%det_mat_phi)
 
          ! Save the gradient wrt to the interstate penalty coefficient
-         tidft_env%grad_wrt_inter_penalty_coeff = interstate_nonorthogonality_penalty / &
-            tidft_env%interstate_nonorthogonality_penalty_coeff
+         tidft_env%grad_wrt_inter_penalty_coeff = -LOG(tidft_env%det_mat_phi)
 
          ! Phi^-1 is needed by the gradient and by the multiplier term
          tidft_env%mat_phi_inv(:,:)=tidft_env%mat_phi(:,:)
