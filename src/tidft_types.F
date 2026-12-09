@@ -224,14 +224,21 @@ MODULE tidft_types
 
       ! CINDY add weight alpha for modified QHQ_S prec
       REAL(KIND=dp)                                      :: weight_alpha_prec
-      ! aeph: penalty preconditioner : u_J, Y_J = P0^-1 u_J, W^-1, C^-1
+      ! aeph: penalty preconditioner P = P0 + U W U^T, applied with the Woodbury identity.
+      ! U has one column per pair of states (A < B) in which at least one state is being
+      ! optimized: u_p = d g_AB / d(variables), g_AB = Phi_AB/SQRT(Phi_AA*Phi_BB).
+      ! pp_pair(:, p) = (A, B). mat_pp_u(p, 1, :) and mat_pp_u(p, 2, :) are the derivatives
+      ! with respect to the variables of state A and of state B; the matrices of a frozen
+      ! state (index below pp_first_state) are not created. mat_pp_y = P0^-1 U,
+      ! pp_winv = W^-1 and pp_cinv = (W^-1 + U^T P0^-1 U)^-1 are pp_npairs x pp_npairs
       LOGICAL                                            :: prec_penalty = .FALSE.
       LOGICAL                                            :: pp_capture = .FALSE., &
                                                             pp_have_u = .FALSE., &
                                                             pp_ready = .FALSE.
-      INTEGER                                            :: pp_m = 0, pp_state = 0
+      INTEGER                                            :: pp_npairs = 0, pp_first_state = 0
       INTEGER, DIMENSION(3)                              :: pp_ncols = 0
-      TYPE(dbcsr_type), DIMENSION(:,:), ALLOCATABLE      :: mat_pp_u, mat_pp_y
+      INTEGER, DIMENSION(:,:), ALLOCATABLE               :: pp_pair
+      TYPE(dbcsr_type), DIMENSION(:,:,:), ALLOCATABLE    :: mat_pp_u, mat_pp_y
       REAL(KIND=dp), DIMENSION(:,:), ALLOCATABLE         :: pp_winv, pp_cinv
 
       !!!!!!!!!!!!!!!!!!!!!!!
