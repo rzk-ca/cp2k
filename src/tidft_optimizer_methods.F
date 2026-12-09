@@ -2384,7 +2384,9 @@ CONTAINS
             tidft_env%e_states(1)%slater_det(1)%ncols_var, &
             metric_inv = tidft_env%mat_s_inv)
 
-      DO stateI = first_state, nstates
+      ! energy_grad and interstate_grad are created for all states (not only from first_state),
+      ! so all of them must be released
+      DO stateI = 1, nstates
          DO ivar = 1, 3
             IF (tidft_env%e_states(stateI)%slater_det(1)%ncols_var(ivar).NE.0) THEN
                CALL dbcsr_release(energy_grad(stateI,ivar))
