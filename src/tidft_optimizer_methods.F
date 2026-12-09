@@ -3509,7 +3509,6 @@ CONTAINS
       TYPE(dbcsr_type), DIMENSION(:, :), INTENT(INOUT)   :: prec_inv
 
       INTEGER                                            :: i, ivar, j, k, m
-      LOGICAL                                            :: ok
       REAL(KIND=dp), DIMENSION(:, :), ALLOCATABLE        :: gmat
 
       tidft_env%pp_ready = .FALSE.
@@ -3557,8 +3556,11 @@ CONTAINS
       IF (ALLOCATED(tidft_env%pp_cinv)) DEALLOCATE (tidft_env%pp_cinv)
       ALLOCATE (tidft_env%pp_cinv(m, m))
       tidft_env%pp_cinv(:, :) = tidft_env%pp_winv(:, :) + gmat(:, :)
-      CALL tidft_pp_spd_inverse(tidft_env%pp_cinv, m, ok)
-      tidft_env%pp_ready = ok
+      ! C is positive definite whenever the normalized overlap matrix of the states (W^-1) and
+      ! the energy preconditioner (U^T P0^-1 U) are. The LAPACK Cholesky inversion aborts
+      ! otherwise: there is no fallback to the energy preconditioner alone
+      CALL matrix_invert_local(tidft_env%pp_cinv, m)
+      tidft_env%pp_ready = .TRUE.
       DEALLOCATE (gmat)
 
    END SUBROUTINE tidft_pp_build
@@ -3603,43 +3605,6 @@ CONTAINS
       DEALLOCATE (a, b)
 
    END SUBROUTINE tidft_pp_apply
-
-! **************************************************************************************************
-!> \brief inverse of a small symmetric matrix by Cholesky; ok = .FALSE. if not positive definite
-!> \par History
-!>       2026.11 created [aeph]
-! **************************************************************************************************
-   SUBROUTINE tidft_pp_spd_inverse(a, n, ok)
-
-      INTEGER, INTENT(IN)                                :: n
-      REAL(KIND=dp), DIMENSION(n, n), INTENT(INOUT)      :: a
-      LOGICAL, INTENT(OUT)                               :: ok
-
-      INTEGER                                            :: i, j
-      REAL(KIND=dp)                                      :: s
-      REAL(KIND=dp), DIMENSION(n, n)                     :: el, elinv
-
-      ok = .FALSE.
-      el(:, :) = 0.0_dp
-      DO j = 1, n
-         s = a(j, j) - SUM(el(j, 1:j - 1)**2)
-         IF (s .LE. 0.0_dp) RETURN
-         el(j, j) = SQRT(s)
-         DO i = j + 1, n
-            el(i, j) = (a(i, j) - SUM(el(i, 1:j - 1)*el(j, 1:j - 1)))/el(j, j)
-         ENDDO
-      ENDDO
-      elinv(:, :) = 0.0_dp
-      DO j = 1, n
-         elinv(j, j) = 1.0_dp/el(j, j)
-         DO i = j + 1, n
-            elinv(i, j) = -SUM(el(i, j:i - 1)*elinv(j:i - 1, j))/el(i, i)
-         ENDDO
-      ENDDO
-      a(:, :) = MATMUL(TRANSPOSE(elinv), elinv)
-      ok = .TRUE.
-
-   END SUBROUTINE tidft_pp_spd_inverse
 
 ! **************************************************************************************************
 !> \brief Allocate temporary storage for an optimizer
