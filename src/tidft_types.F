@@ -230,8 +230,9 @@ MODULE tidft_types
       ! pp_pair(:, p) = (A, B). mat_pp_u(p, 1, :) and mat_pp_u(p, 2, :) are the derivatives
       ! with respect to the variables of state A and of state B; the matrices of a frozen
       ! state (index below pp_first_state) are not created. mat_pp_y = P0^-1 U,
-      ! pp_winv = W^-1 and pp_cinv = (W^-1 + U^T P0^-1 U)^-1 are pp_npairs x pp_npairs
-      LOGICAL                                            :: prec_penalty = .FALSE.
+      ! pp_winv = W^-1 and pp_cinv = (W^-1 + U^T P0^-1 U)^-1 are pp_npairs x pp_npairs.
+      ! prec_penalty is the type selected with PRECONDITIONER_PENALTY (0 = none)
+      INTEGER                                            :: prec_penalty = 0
       LOGICAL                                            :: pp_capture = .FALSE., &
                                                             pp_have_u = .FALSE., &
                                                             pp_ready = .FALSE.

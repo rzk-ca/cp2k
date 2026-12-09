@@ -42,7 +42,8 @@ MODULE tidft_optimizer_methods
    USE input_constants,                 ONLY: &
         cg_dai_yuan, cg_fletcher, cg_fletcher_reeves, &
         cg_hager_zhang, cg_hestenes_stiefel, cg_liu_storey, cg_polak_ribiere, cg_zero, &
-        tidft_prec_zero, tidft_prec_s, tidft_prec_h_s, tidft_prec_qhq_s, tidft_prec_qhq_qsq
+        tidft_prec_zero, tidft_prec_s, tidft_prec_h_s, tidft_prec_qhq_s, tidft_prec_qhq_qsq, &
+        tidft_prec_penalty_gauss_newton
    USE iterate_matrix,                  ONLY: determinant
    USE kinds,                           ONLY: default_path_length, default_string_length, dp
    USE machine,                         ONLY: m_walltime
@@ -2045,7 +2046,8 @@ CONTAINS
       ! aeph: penalty preconditioner. The derivatives of the normalized overlaps are collected
       ! for every pair of states with at least one state being optimized (all pairs without
       ! STATE_BY_STATE, the pairs of the current state with the previous ones otherwise)
-      pp_capture_now = tidft_env%pp_capture .AND. tidft_env%prec_penalty .AND. &
+      pp_capture_now = tidft_env%pp_capture .AND. &
+                       (tidft_env%prec_penalty .EQ. tidft_prec_penalty_gauss_newton) .AND. &
                        interstate_penalty_component .AND. &
                        (nstates .GE. 2) .AND. (lambda_eff .GT. 0.0_dp)
       tidft_env%pp_capture = .FALSE.
