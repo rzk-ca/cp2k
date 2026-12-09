@@ -428,6 +428,10 @@ CONTAINS
 
       ALLOCATE(tidft_env%e_states(nstates))
       ALLOCATE(tidft_env%mat_phi_spin(nstates,nstates,nspins))
+      ! Not all elements are computed: the state-by-state optimization fills the block of the
+      ! states optimized so far, and a spin channel without electrons is skipped. One is the
+      ! determinant of an empty overlap matrix, the correct value for such a channel
+      tidft_env%mat_phi_spin(:,:,:) = 1.0_dp
       ALLOCATE(tidft_env%mat_phi(nstates,nstates))
       ALLOCATE(tidft_env%mat_phi_inv(nstates,nstates))
       ! signed-overlap multipliers (one per state, used for states J < current I)
