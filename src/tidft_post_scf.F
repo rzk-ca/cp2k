@@ -293,17 +293,20 @@ CONTAINS
                      ENDIF
                   ENDIF
 
-                  ! tempNO2 = tempNO1.adj(sigma_GS,ES)
-                  ! RZK-WARNING: Or perhaps tempNO2 = tempNO1.adj(sigma_JI)
+                  ! tempNO2 = tempNO1.adj(sigma_GS,ES)^T, so that the trace with T_ES below is
+                  !   SUM_ij <i_GS|D|j_ES> adj(sigma_GS,ES)_ji,
+                  ! the first-order change of det(sigma_GS,ES) when D is added to the metric
+                  ! (Jacobi's formula). mat_adj_sigma(A,B) is stored for A <= B and is
+                  ! adj(sigma_AB); adj(sigma_BA) is its transpose
                   IF (indexGS .LE. indexES) THEN
-                     CALL dbcsr_multiply("N", "N", scaling_factor, &
+                     ! Note the transpose
+                     CALL dbcsr_multiply("N", "T", scaling_factor, &
                              tempNO1, &
                              tidft_env%mat_adj_sigma(indexGS, indexES, idet, ispin), &
                              0.0_dp, tempNO2, &
                              filter_eps=tidft_env%eps_filter)
                   ELSE
-                     ! Note the transpose
-                     CALL dbcsr_multiply("N", "T", scaling_factor, &
+                     CALL dbcsr_multiply("N", "N", scaling_factor, &
                              tempNO1, &
                              tidft_env%mat_adj_sigma(indexES, indexGS, idet, ispin), &
                              0.0_dp, tempNO2, &
