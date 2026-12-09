@@ -167,7 +167,7 @@ CONTAINS
                                                             istate, nspins, &
                                                             nstates, idet, &
                                                             indexGS, indexES, &
-                                                            nderivs, ndets
+                                                            nderivs, ndets, other_spin
       REAL(kind=dp)                                      :: osc_strength, &
                                                             scaling_factor, &
                                                             excitationE
@@ -277,6 +277,21 @@ CONTAINS
                   ! take the normalization into account
                   scaling_factor = 1.0_dp / SQRT( tidft_env%mat_phi_spin(indexGS,indexGS,ispin) * &
                      tidft_env%mat_phi_spin(indexES,indexES,ispin) )
+
+                  ! The matrix element of a one-electron operator between two determinants is the
+                  ! sum over the spin channels of the term of that channel times the overlap of the
+                  ! two determinants in the other channel. Without this factor the channel that is
+                  ! not excited contributes its whole dipole moment relative to the origin.
+                  ! RZK-WARNING: not applied for nspins = 1, where the theory is not developed
+                  IF (nspins .EQ. 2) THEN
+                     other_spin = 3 - ispin
+                     IF (tidft_env%e_states(indexGS)%slater_det(idet)%nelectrons_ab(other_spin) .GT. 0) THEN
+                        scaling_factor = scaling_factor * &
+                           tidft_env%mat_phi_spin(indexGS,indexES,other_spin) / &
+                           SQRT( tidft_env%mat_phi_spin(indexGS,indexGS,other_spin) * &
+                                 tidft_env%mat_phi_spin(indexES,indexES,other_spin) )
+                     ENDIF
+                  ENDIF
 
                   ! tempNO2 = tempNO1.adj(sigma_GS,ES)
                   ! RZK-WARNING: Or perhaps tempNO2 = tempNO1.adj(sigma_JI)
