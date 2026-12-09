@@ -27,7 +27,7 @@ MODULE input_cp2k_tidft
         spd_inversion_dense_cholesky, spd_inversion_ls_hotelling, spd_inversion_ls_taylor, &
         trustr_cauchy, trustr_dogleg, trustr_steihaug, tidft_prec_zero, &
         tidft_prec_s, xalmo_trial_r0_out, xalmo_trial_simplex, tidft_prec_h_s, tidft_prec_qhq_s, &
-        tidft_prec_qhq_qsq
+        tidft_prec_qhq_qsq, tidft_prec_penalty_none, tidft_prec_penalty_gauss_newton
    USE input_val_types,                 ONLY: char_t,&
                                               integer_t,&
                                               lchar_t,&
@@ -336,6 +336,24 @@ CONTAINS
          CALL section_add_keyword(section, keyword)
          CALL keyword_release(keyword)
 
+         CALL keyword_create(keyword, __LOCATION__, name="PRECONDITIONER_PENALTY", &
+                             description="Select the preconditioner of the interstate penalty. It is "// &
+                             "used whenever INTERSTATE_COMPONENT is on and is added to the "// &
+                             "preconditioner selected with PRECONDITIONER_ENERGY: with "// &
+                             "PRECONDITIONER_ENERGY NONE it is the only preconditioner.", &
+                             usage="PRECONDITIONER_PENALTY GAUSS_NEWTON", &
+                             default_i_val=tidft_prec_penalty_gauss_newton, &
+                             enum_c_vals=s2a("NONE", "GAUSS_NEWTON"), &
+                             enum_desc=s2a("Do not precondition the interstate penalty.", &
+                                           "Gauss-Newton curvature of the interstate penalty in the "// &
+                                           "normalized overlaps between the states. It is a low-rank "// &
+                                           "term, one vector per pair of states with at least one state "// &
+                                           "being optimized, and the sum with the energy preconditioner "// &
+                                           "is inverted with the Woodbury identity."), &
+                             enum_i_vals=(/tidft_prec_penalty_none, tidft_prec_penalty_gauss_newton/))
+         CALL section_add_keyword(section, keyword)
+         CALL keyword_release(keyword)
+
          CALL keyword_create(keyword, __LOCATION__, name="MAX_ITER_OUTER_LOOP", &
                              description="Maximum number of iterations in the outer loop. "// &
                              "Use the outer loop to update the preconditioner and reset the conjugator. "// &
@@ -344,12 +362,16 @@ CONTAINS
          CALL section_add_keyword(section, keyword)
          CALL keyword_release(keyword)
 
-         CALL keyword_create(keyword, __LOCATION__, name="PRECONDITIONER", &
-                             description="Select a preconditioner for the conjugate gradient optimization", &
-                             usage="PRECONDITIONER OVERLAP", &
+         CALL keyword_create(keyword, __LOCATION__, name="PRECONDITIONER_ENERGY", &
+                             variants=(/"PRECONDITIONER"/), &
+                             description="Select the preconditioner of the energy for the conjugate "// &
+                             "gradient optimization. The preconditioner of the interstate penalty, "// &
+                             "PRECONDITIONER_PENALTY, is added to it. The former name of this keyword, "// &
+                             "PRECONDITIONER, is still accepted.", &
+                             usage="PRECONDITIONER_ENERGY QHQ_S", &
                              default_i_val=tidft_prec_qhq_s, &
                              enum_c_vals=s2a("NONE", "H_S", "QHQ_S", "QHQ_QSQ", "S"), &
-                             enum_desc=s2a("Do not use preconditioner.", &
+                             enum_desc=s2a("Do not use a preconditioner of the energy.", &
                                            "The Kohn-Sham Hamiltonian plus the overlap. Cholesky inversion is used.", &
                                            "Virtual-virtual block of the Kohn-Sham Hamiltonian plus the overlap. "// &
                                            "Cholesky inversion is used.", &

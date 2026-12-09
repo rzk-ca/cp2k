@@ -42,7 +42,8 @@ MODULE tidft_optimizer_methods
    USE input_constants,                 ONLY: &
         cg_dai_yuan, cg_fletcher, cg_fletcher_reeves, &
         cg_hager_zhang, cg_hestenes_stiefel, cg_liu_storey, cg_polak_ribiere, cg_zero, &
-        tidft_prec_zero, tidft_prec_s, tidft_prec_h_s, tidft_prec_qhq_s, tidft_prec_qhq_qsq
+        tidft_prec_zero, tidft_prec_s, tidft_prec_h_s, tidft_prec_qhq_s, tidft_prec_qhq_qsq, &
+        tidft_prec_penalty_gauss_newton
    USE iterate_matrix,                  ONLY: determinant
    USE kinds,                           ONLY: default_path_length, default_string_length, dp
    USE machine,                         ONLY: m_walltime
@@ -684,7 +685,7 @@ CONTAINS
          DEALLOCATE(tidft_env%mat_t_gauge_ref)
          tidft_env%gauge_ref_set = .FALSE.
       ENDIF
-
+      CALL tidft_pp_release(tidft_env)
       tidft_env%tidft_optimizer_pcg%eps_error = save_eps_scf
 
    END SUBROUTINE penalty_strength_variation
@@ -877,6 +878,10 @@ CONTAINS
             ! compute objective (loss) function
             ! compute the gradient
             loss_components(:) = 0.0_dp
+            ! penalty preconditioner: the derivatives of the interstate overlaps are collected
+            ! by the first analytical gradient evaluation of each PCG start (with
+            ! NUMERICAL_GRADIENT this is the evaluation at the unshifted point)
+            tidft_env%pp_capture = (iteration .EQ. 0)
             IF (tidft_env%numerical_gradient) THEN
                CALL tidft_optimizer_numerical_gradient( &
                        qs_env = qs_env, &
@@ -1285,7 +1290,9 @@ CONTAINS
                                                             DetDiagonalPhi, &
                                                             determinant_spd, &
                                                             multiplier_term, g_IJ, &
-                                                            mult_pair_factor, mult_self_factor
+                                                            mult_pair_factor, mult_self_factor, &
+                                                            pp_coef, pp_s
+      INTEGER                                            :: pp_ipair, pp_iside
       ! aeph: old floor for det(Phi) 
       !REAL(KIND=dp), PARAMETER                          :: eps_det = 1.0E-10_dp
       TYPE(cp_logger_type), POINTER                      :: logger
@@ -1308,11 +1315,11 @@ CONTAINS
                                                             augmented_penalty_component,  &
                                                             alm_active, & ! aeph: ALM gate warm up
                                                             multiplier_term_on, &
-                                                            not_evaluated
+                                                            not_evaluated, pp_capture_now
 
       ! GRADIENT
       TYPE(dbcsr_type)                                   :: tempNO2, tempOO1, &
-                                                            tempOO2, ST, STsiginv
+                                                            tempOO2, ST, STsiginv, pp_x
       TYPE(dbcsr_type), ALLOCATABLE, DIMENSION(:,:)      :: mat_g, &
                                                             mat_g_intra, &
                                                             mat_g_inter
@@ -2036,7 +2043,15 @@ CONTAINS
       ! Phi^-1 (mat_phi_inv) is computed together with the interstate penalty value
 
       ALLOCATE(gradient_temp(3))
-
+      ! aeph: penalty preconditioner. The derivatives of the normalized overlaps are collected
+      ! for every pair of states with at least one state being optimized (all pairs without
+      ! STATE_BY_STATE, the pairs of the current state with the previous ones otherwise)
+      pp_capture_now = tidft_env%pp_capture .AND. &
+                       (tidft_env%prec_penalty .EQ. tidft_prec_penalty_gauss_newton) .AND. &
+                       interstate_penalty_component .AND. &
+                       (nstates .GE. 2) .AND. (lambda_eff .GT. 0.0_dp)
+      tidft_env%pp_capture = .FALSE.
+      IF (pp_capture_now) CALL tidft_pp_init(tidft_env, first_state, nstates, gradient_out)
       DO stateI = first_state, nstates
          DO idet = 1, ndets
             ! triplet_correction uses beta-gradient to correct alpha-gradient
@@ -2359,16 +2374,13 @@ CONTAINS
                               !   CALL dbcsr_create(tempOO2, template=tidft_env%mat_adj_sigma(stateJ,stateI,idet,ispin))
                               !   CALL dbcsr_transposed(tempOO2, tidft_env%mat_adj_sigma(stateJ,stateI,idet,ispin))
                               !ENDIF
-
                               ! Do NOT compute for triplet_correction and the first determinant
                               ! This means compute for triplet_correction==.FALSE. .OR. idet.EQ.2
                               IF ( .NOT.(tidft_env%triplet_correction .AND. idet.EQ.1) ) THEN
-
-                                 IF (ispin .EQ. 1) THEN
-                                    opposite_spin = 2
-                                 ELSE
-                                    opposite_spin = 1
-                                 ENDIF
+                                 ! aeph: determinant factor of the other spin; with nspins = 1, Phi_IJ = det(sigma_IJ)**2
+                                 ! aeph: and gradVAR supplies the factor 2, so the factor is spin 1's own determinant
+                                 opposite_spin = 3 - ispin
+                                 IF (nspins .EQ. 1) opposite_spin = 1
                                  ! Weight of the pair term: the penalty part (Phi^-1)_JI plus
                                  ! the multiplier part mu_J/SQRT(Phi_II*Phi_JJ), folded into the
                                  ! overall factor -2*lambda_eff applied below
@@ -2379,10 +2391,6 @@ CONTAINS
                                             tidft_env%mat_phi(stateJ,stateJ)) / &
                                        (-2.0_dp * lambda_eff)
                                  ENDIF
-                                 CALL dbcsr_scale(tempOO2, &
-                                         tidft_env%mat_phi_spin(stateJ,stateI,opposite_spin) * &
-                                         (tidft_env%mat_phi_inv(stateJ,stateI) + mult_pair_factor) )
-
                                  ! S.T_Jindex
                                  ! RZK-WARNING: optimize N^2 re-evaluations to N
                                  CALL dbcsr_create(tempNO2, &
@@ -2397,20 +2405,58 @@ CONTAINS
                                  ELSE
                                     CALL dbcsr_copy(tempNO2,ST)
                                  ENDIF
-
+                                 ! aeph: dg_IJ/dT_I (J /= I, this spin) for the penalty preconditioner:
+                                 ! aeph: Phi^opp_IJ/SQRT(Phi_II*Phi_JJ) * S.T_J.adj(sigma_IJ) - g_IJ * S.T_I.sigma_II^-1
+                                 ! It is the part of u_p, p = pair (I,J), that belongs to the variables of state I
+                                 IF (pp_capture_now .AND. stateJ .NE. stateI) THEN
+                                    pp_ipair = tidft_pp_pair_index(first_state, stateI, stateJ)
+                                    pp_iside = 1
+                                    IF (stateI .GT. stateJ) pp_iside = 2
+                                    pp_coef = 1.0_dp/SQRT(tidft_env%mat_phi(stateI,stateI)* &
+                                                          tidft_env%mat_phi(stateJ,stateJ))
+                                    pp_s = tidft_env%mat_phi(stateI,stateJ)*pp_coef
+                                    pp_coef = tidft_env%mat_phi_spin(stateJ,stateI,opposite_spin)*pp_coef
+                                    CALL dbcsr_create(pp_x, template=mat_g_inter(stateI, ispin))
+                                    CALL dbcsr_multiply("N", "N", pp_coef, tempNO2, tempOO2, &
+                                            0.0_dp, pp_x, filter_eps=tidft_env%eps_filter)
+                                    CALL dbcsr_add(pp_x, STsiginv, 1.0_dp, -pp_s)
+                                    DO ivar = 1, 3
+                                       IF (tidft_env%e_states(stateI)%slater_det(1)%ncols_var(ivar).NE.0) THEN
+                                          CALL dbcsr_create(gradient_temp(ivar), template=gradient_out(stateI,ivar))
+                                          CALL dbcsr_set(gradient_temp(ivar), 0.0_dp)
+                                       ENDIF
+                                    ENDDO
+                                    CALL gradVAR_scale_split_increment( &
+                                            mat_g_out=gradient_temp(:), &
+                                            ncols_var=tidft_env%e_states(stateI)%slater_det(1)%ncols_var, &
+                                            mat_g_in=pp_x, &
+                                            mat_s=tidft_env%mat_s, &
+                                            idet=idet, &
+                                            ispin=ispin, &
+                                            nspins=nspins, &
+                                            triplet_correction=tidft_env%triplet_correction, &
+                                            energy_term=.FALSE.)
+                                    DO ivar = 1, 3
+                                       IF (tidft_env%e_states(stateI)%slater_det(1)%ncols_var(ivar).NE.0) THEN
+                                          CALL dbcsr_add(tidft_env%mat_pp_u(pp_ipair,pp_iside,ivar), &
+                                                  gradient_temp(ivar), 1.0_dp, 1.0_dp)
+                                          CALL dbcsr_release(gradient_temp(ivar))
+                                       ENDIF
+                                    ENDDO
+                                    CALL dbcsr_release(pp_x)
+                                 ENDIF
+                                 CALL dbcsr_scale(tempOO2, &
+                                         tidft_env%mat_phi_spin(stateJ,stateI,opposite_spin) * &
+                                         (tidft_env%mat_phi_inv(stateJ,stateI) + mult_pair_factor))
                                  CALL dbcsr_multiply("N", "N", 1.0_dp, &
                                          tempNO2, &
                                          tempOO2, &
                                          1.0_dp, mat_g_inter(stateI, ispin), &
                                          filter_eps=tidft_env%eps_filter)
                                  CALL dbcsr_release(tempNO2)
-
                               ENDIF ! only triplet determinant is used in the penalty
-
                               CALL dbcsr_release(tempOO2)
-
                            ENDIF ! zero MOs for state J
-
                         ENDDO ! stateJ loop
 
                      ! Do NOT compute for triplet_correction and the first determinant
@@ -2478,7 +2524,11 @@ CONTAINS
          ENDDO ! idet
       ENDDO ! stateI
       DEALLOCATE(gradient_temp)
-
+      ! aeph: Gauss newton weight
+      IF (pp_capture_now) THEN
+         CALL tidft_pp_set_winv(tidft_env, lambda_eff, nstates)
+         tidft_env%pp_have_u = .TRUE.
+      ENDIF
       ! CINDY: compute energy grad component norm
       E_grad_norm = 0.0_dp
       interstate_norm = 0.0_dp
@@ -3214,7 +3264,6 @@ CONTAINS
          IF (iteration .EQ. 0) THEN
             CALL tidft_compute_invert_preconditioner(tidft_env, precond, prec_inv)
          ENDIF
-
          CALL tidft_optimizer_mainvar_multiply_diff( &
                  "N", "N", &
                  -1.0_dp, &
@@ -3224,9 +3273,7 @@ CONTAINS
                  step, &
                  tidft_env%eps_filter, &
                  tidft_env%e_states(1)%slater_det(1)%ncols_var)
-
       CASE (tidft_prec_s)
-
          CALL tidft_optimizer_mainvar_multiply( &
                  "N", "N", &
                  -1.0_dp, &
@@ -3249,6 +3296,13 @@ CONTAINS
       CASE DEFAULT
          CPABORT("Illegal preconditioner")
       END SELECT
+
+      ! aeph: penalty preconditioner. The Gauss-Newton curvature of the interstate penalty is
+      ! added to the energy preconditioner P0 selected above (the identity if there is none):
+      ! step = -(P0 + U W U^T)^-1 g = step0 - SUM_p a_p Y_p. The Woodbury factors are rebuilt
+      ! at each PCG start from the overlap derivatives collected with the gradient
+      IF (iteration .EQ. 0) CALL tidft_pp_build(tidft_env, precond, prec_inv)
+      IF (tidft_env%pp_ready) CALL tidft_pp_apply(tidft_env, grad, step)
 
 !tiidft
 !tiidft      ELSE ! use second derivatives
@@ -3377,6 +3431,371 @@ CONTAINS
 !tiidft      ENDIF ! second derivative type fork
 
    END SUBROUTINE tidft_optimizer_grad_to_step
+! **************************************************************************************************
+!> \brief releases the storage of the penalty preconditioner (U, Y = P0^-1 U, W^-1, C^-1)
+!> \par History
+!>       2026.11 created [aeph]
+!>       2026.12 one column of U per pair of states
+! **************************************************************************************************
+   SUBROUTINE tidft_pp_release(tidft_env)
+
+      TYPE(tidft_env_type), INTENT(INOUT)                :: tidft_env
+
+      INTEGER                                            :: ipair, iside, ivar
+
+      IF (ALLOCATED(tidft_env%mat_pp_u)) THEN
+         DO ipair = 1, SIZE(tidft_env%mat_pp_u, 1)
+            DO iside = 1, 2
+               IF (tidft_env%pp_pair(iside, ipair) .LT. tidft_env%pp_first_state) CYCLE
+               DO ivar = 1, 3
+                  IF (tidft_env%pp_ncols(ivar) .NE. 0) &
+                     CALL dbcsr_release(tidft_env%mat_pp_u(ipair, iside, ivar))
+               ENDDO
+            ENDDO
+         ENDDO
+         DEALLOCATE (tidft_env%mat_pp_u)
+      ENDIF
+      IF (ALLOCATED(tidft_env%mat_pp_y)) THEN
+         DO ipair = 1, SIZE(tidft_env%mat_pp_y, 1)
+            DO iside = 1, 2
+               IF (tidft_env%pp_pair(iside, ipair) .LT. tidft_env%pp_first_state) CYCLE
+               DO ivar = 1, 3
+                  IF (tidft_env%pp_ncols(ivar) .NE. 0) &
+                     CALL dbcsr_release(tidft_env%mat_pp_y(ipair, iside, ivar))
+               ENDDO
+            ENDDO
+         ENDDO
+         DEALLOCATE (tidft_env%mat_pp_y)
+      ENDIF
+      IF (ALLOCATED(tidft_env%pp_pair)) DEALLOCATE (tidft_env%pp_pair)
+      IF (ALLOCATED(tidft_env%pp_winv)) DEALLOCATE (tidft_env%pp_winv)
+      IF (ALLOCATED(tidft_env%pp_cinv)) DEALLOCATE (tidft_env%pp_cinv)
+      tidft_env%pp_npairs = 0
+      tidft_env%pp_have_u = .FALSE.
+      tidft_env%pp_ready = .FALSE.
+
+   END SUBROUTINE tidft_pp_release
+
+! **************************************************************************************************
+!> \brief Index of the pair of states (I,J) in the list of pairs of the penalty preconditioner.
+!>        The list holds the pairs (A,B), A < B, with B not below the first optimized state,
+!>        ordered by B and then by A (see tidft_pp_init). With STATE_BY_STATE the pairs are
+!>        (J, current state) and the index is J
+!> \param first_state first state that is being optimized
+!> \param stateI ...
+!> \param stateJ ...
+!> \return ...
+!> \par History
+!>       2026.12 created
+! **************************************************************************************************
+   PURE FUNCTION tidft_pp_pair_index(first_state, stateI, stateJ) RESULT(ipair)
+
+      INTEGER, INTENT(IN)                                :: first_state, stateI, stateJ
+      INTEGER                                            :: ipair
+
+      INTEGER                                            :: first_b, stateA, stateB
+
+      stateA = MIN(stateI, stateJ)
+      stateB = MAX(stateI, stateJ)
+      first_b = MAX(first_state, 2)
+      ipair = ((stateB - 1)*(stateB - 2) - (first_b - 1)*(first_b - 2))/2 + stateA
+
+   END FUNCTION tidft_pp_pair_index
+
+! **************************************************************************************************
+!> \brief Starts a new penalty preconditioner: lists the pairs of states (A,B), A < B, in which
+!>        at least one state is being optimized and creates the matrices that will hold
+!>        u_p = d g_AB / d(variables), set to zero
+!> \param tidft_env ...
+!> \param first_state first state that is being optimized (the states below it are frozen)
+!> \param nstates current number of states
+!> \param mat_template matrices of the variables of all states, e.g. the gradient
+!> \par History
+!>       2026.12 created
+! **************************************************************************************************
+   SUBROUTINE tidft_pp_init(tidft_env, first_state, nstates, mat_template)
+
+      TYPE(tidft_env_type), INTENT(INOUT)                :: tidft_env
+      INTEGER, INTENT(IN)                                :: first_state, nstates
+      TYPE(dbcsr_type), DIMENSION(:, :), INTENT(IN)      :: mat_template
+
+      INTEGER                                            :: ipair, iside, istate, ivar, stateA, &
+                                                            stateB
+
+      CALL tidft_pp_release(tidft_env)
+
+      tidft_env%pp_first_state = first_state
+      tidft_env%pp_ncols(:) = tidft_env%e_states(nstates)%slater_det(1)%ncols_var(:)
+      tidft_env%pp_npairs = 0
+      DO stateB = MAX(first_state, 2), nstates
+         tidft_env%pp_npairs = tidft_env%pp_npairs + stateB - 1
+      ENDDO
+
+      ALLOCATE (tidft_env%pp_pair(2, tidft_env%pp_npairs))
+      ALLOCATE (tidft_env%mat_pp_u(tidft_env%pp_npairs, 2, 3))
+      ipair = 0
+      DO stateB = MAX(first_state, 2), nstates
+         DO stateA = 1, stateB - 1
+            ipair = ipair + 1
+            CPASSERT(ipair .EQ. tidft_pp_pair_index(first_state, stateA, stateB))
+            tidft_env%pp_pair(1, ipair) = stateA
+            tidft_env%pp_pair(2, ipair) = stateB
+            DO iside = 1, 2
+               istate = tidft_env%pp_pair(iside, ipair)
+               IF (istate .LT. first_state) CYCLE
+               DO ivar = 1, 3
+                  IF (tidft_env%pp_ncols(ivar) .NE. 0) THEN
+                     CALL dbcsr_create(tidft_env%mat_pp_u(ipair, iside, ivar), &
+                                       template=mat_template(istate, ivar))
+                     CALL dbcsr_set(tidft_env%mat_pp_u(ipair, iside, ivar), 0.0_dp)
+                  ENDIF
+               ENDDO
+            ENDDO
+         ENDDO
+      ENDDO
+
+   END SUBROUTINE tidft_pp_init
+
+! **************************************************************************************************
+!> \brief Inverse of the Gauss-Newton weight W of the penalty preconditioner. W is the Hessian of
+!>        -lambda*ln det(N) in the normalized overlaps g_p = N_AB of the pairs p = (A,B) listed
+!>        by tidft_pp_init, N being the normalized overlap matrix of the states:
+!>           W_pq = 2 lambda [(N^-1)_AC (N^-1)_BD + (N^-1)_AD (N^-1)_BC],  p = (A,B), q = (C,D)
+!>        If only the last state I is optimized (STATE_BY_STATE), the pairs are (J,I) and
+!>        the inverse has a closed form with the frozen block A = N_JK and g_J = N_JI:
+!>           W^-1 = (1-q)/(2 lambda) [A - 2 g g^T/(1+q)],  1-q = 1/(Phi_II (Phi^-1)_II)
+!>        Otherwise W is built from N^-1 and inverted with LAPACK
+!> \param tidft_env ...
+!> \param lambda strength of the interstate penalty
+!> \param nstates current number of states
+!> \par History
+!>       2026.11 created [aeph]
+!>       2026.12 weight for all pairs of states
+! **************************************************************************************************
+   SUBROUTINE tidft_pp_set_winv(tidft_env, lambda, nstates)
+
+      TYPE(tidft_env_type), INTENT(INOUT)                :: tidft_env
+      REAL(KIND=dp), INTENT(IN)                          :: lambda
+      INTEGER, INTENT(IN)                                :: nstates
+
+      INTEGER                                            :: i, ipair, j, jpair, k, m, stateA, &
+                                                            stateB, stateC, stateD
+      REAL(KIND=dp)                                      :: omq, q
+      REAL(KIND=dp), DIMENSION(:), ALLOCATABLE           :: g
+      REAL(KIND=dp), DIMENSION(:, :), ALLOCATABLE        :: ninv
+
+      m = tidft_env%pp_npairs
+      IF (ALLOCATED(tidft_env%pp_winv)) DEALLOCATE (tidft_env%pp_winv)
+      ALLOCATE (tidft_env%pp_winv(m, m))
+
+      IF (tidft_env%pp_first_state .EQ. nstates) THEN
+
+         ! pairs (J,I) of the optimized state I with the frozen states, the pair index is J
+         i = nstates
+         ALLOCATE (g(m))
+         omq = 1.0_dp/(tidft_env%mat_phi(i, i)*tidft_env%mat_phi_inv(i, i))
+         q = 1.0_dp - omq
+         DO j = 1, m
+            g(j) = tidft_env%mat_phi(i, j)/SQRT(tidft_env%mat_phi(i, i)*tidft_env%mat_phi(j, j))
+         ENDDO
+         DO k = 1, m
+            DO j = 1, m
+               tidft_env%pp_winv(j, k) = omq/(2.0_dp*lambda)*( &
+                                         tidft_env%mat_phi(j, k)/SQRT(tidft_env%mat_phi(j, j)*tidft_env%mat_phi(k, k)) - &
+                                         2.0_dp*g(j)*g(k)/(1.0_dp + q))
+            ENDDO
+         ENDDO
+         DEALLOCATE (g)
+
+      ELSE
+
+         ! inverse of the normalized overlap matrix of the states
+         ALLOCATE (ninv(nstates, nstates))
+         DO k = 1, nstates
+            DO j = 1, nstates
+               ninv(j, k) = SQRT(tidft_env%mat_phi(j, j)*tidft_env%mat_phi(k, k))*tidft_env%mat_phi_inv(j, k)
+            ENDDO
+         ENDDO
+         DO jpair = 1, m
+            stateC = tidft_env%pp_pair(1, jpair)
+            stateD = tidft_env%pp_pair(2, jpair)
+            DO ipair = 1, m
+               stateA = tidft_env%pp_pair(1, ipair)
+               stateB = tidft_env%pp_pair(2, ipair)
+               tidft_env%pp_winv(ipair, jpair) = 2.0_dp*lambda*( &
+                                                 ninv(stateA, stateC)*ninv(stateB, stateD) + &
+                                                 ninv(stateA, stateD)*ninv(stateB, stateC))
+            ENDDO
+         ENDDO
+         DEALLOCATE (ninv)
+         ! W is positive definite if the overlap matrix of the states is; aborts otherwise
+         CALL matrix_invert_local(tidft_env%pp_winv, m)
+
+      ENDIF
+
+   END SUBROUTINE tidft_pp_set_winv
+
+! **************************************************************************************************
+!> \brief preconditioner rebuild: Y = P0^-1 U and C^-1 = (W^-1 + U^T P0^-1 U)^-1, where P0 is
+!>        the energy preconditioner (the identity if there is none)
+!> \param tidft_env ...
+!> \param precond type of the energy preconditioner
+!> \param prec_inv inverse of the energy preconditioner of each state, used by the
+!>        preconditioners that are built from the Kohn-Sham matrix
+!> \par History
+!>       2026.11 created [aeph]
+!>       2026.12 all pairs of states, all energy preconditioners
+! **************************************************************************************************
+   SUBROUTINE tidft_pp_build(tidft_env, precond, prec_inv)
+
+      TYPE(tidft_env_type), INTENT(INOUT)                :: tidft_env
+      INTEGER, INTENT(IN)                                :: precond
+      TYPE(dbcsr_type), DIMENSION(:, :), INTENT(INOUT)   :: prec_inv
+
+      INTEGER                                            :: ipair, iside, istate, ivar, jpair, &
+                                                            jside, m
+      REAL(KIND=dp)                                      :: prod
+      REAL(KIND=dp), DIMENSION(:, :), ALLOCATABLE        :: gmat
+
+      tidft_env%pp_ready = .FALSE.
+      IF (.NOT. tidft_env%pp_have_u) RETURN
+      tidft_env%pp_have_u = .FALSE.
+      m = tidft_env%pp_npairs
+      IF (m .LT. 1) RETURN
+
+      ! Y = P0^-1 U (contravariant, like the step). P0^-1 is applied to each column of U
+      ! exactly as tidft_optimizer_grad_to_step applies it to the gradient
+      CPASSERT(.NOT. ALLOCATED(tidft_env%mat_pp_y))
+      ALLOCATE (tidft_env%mat_pp_y(m, 2, 3))
+      DO ipair = 1, m
+         DO iside = 1, 2
+            istate = tidft_env%pp_pair(iside, ipair)
+            IF (istate .LT. tidft_env%pp_first_state) CYCLE
+            DO ivar = 1, 3
+               IF (tidft_env%pp_ncols(ivar) .NE. 0) &
+                  CALL dbcsr_create(tidft_env%mat_pp_y(ipair, iside, ivar), &
+                                    template=tidft_env%mat_pp_u(ipair, iside, ivar))
+            ENDDO
+            SELECT CASE (precond)
+            CASE (tidft_prec_h_s, tidft_prec_qhq_s, tidft_prec_qhq_qsq)
+               CALL tidft_optimizer_mainvar_multiply_diff( &
+                       "N", "N", 1.0_dp, &
+                       prec_inv(istate:istate, :), &
+                       tidft_env%mat_pp_u(ipair:ipair, iside, :), &
+                       0.0_dp, &
+                       tidft_env%mat_pp_y(ipair:ipair, iside, :), &
+                       tidft_env%eps_filter, &
+                       tidft_env%pp_ncols)
+            CASE (tidft_prec_s)
+               CALL tidft_optimizer_mainvar_multiply( &
+                       "N", "N", 1.0_dp, &
+                       tidft_env%mat_s_inv, &
+                       tidft_env%mat_pp_u(ipair:ipair, iside, :), &
+                       0.0_dp, &
+                       tidft_env%mat_pp_y(ipair:ipair, iside, :), &
+                       tidft_env%eps_filter, &
+                       tidft_env%pp_ncols)
+            CASE (tidft_prec_zero)
+               CALL tidft_optimizer_mainvar_copy( &
+                       tidft_env%mat_pp_y(ipair:ipair, iside, :), &
+                       tidft_env%mat_pp_u(ipair:ipair, iside, :), &
+                       ncols_var=tidft_env%pp_ncols)
+            CASE DEFAULT
+               CPABORT("Illegal preconditioner")
+            END SELECT
+         ENDDO
+      ENDDO
+
+      ! G_pq = <u_p, Y_q> (covariant x contravariant), symmetrized. Two pairs couple through
+      ! the variables of every optimized state that they share
+      ALLOCATE (gmat(m, m))
+      gmat(:, :) = 0.0_dp
+      DO jpair = 1, m
+         DO ipair = 1, m
+            DO jside = 1, 2
+               DO iside = 1, 2
+                  istate = tidft_env%pp_pair(iside, ipair)
+                  IF (istate .NE. tidft_env%pp_pair(jside, jpair)) CYCLE
+                  IF (istate .LT. tidft_env%pp_first_state) CYCLE
+                  CALL tidft_optimizer_mainvar_dot( &
+                          mat_left=tidft_env%mat_pp_u(ipair:ipair, iside, :), &
+                          mat_right=tidft_env%mat_pp_y(jpair:jpair, jside, :), &
+                          mat_left_covariant=.TRUE., &
+                          mat_right_covariant=.FALSE., &
+                          dot_product=prod, &
+                          ncols_var=tidft_env%pp_ncols)
+                  gmat(ipair, jpair) = gmat(ipair, jpair) + prod
+               ENDDO
+            ENDDO
+         ENDDO
+      ENDDO
+      gmat(:, :) = 0.5_dp*(gmat(:, :) + TRANSPOSE(gmat(:, :)))
+
+      IF (ALLOCATED(tidft_env%pp_cinv)) DEALLOCATE (tidft_env%pp_cinv)
+      ALLOCATE (tidft_env%pp_cinv(m, m))
+      tidft_env%pp_cinv(:, :) = tidft_env%pp_winv(:, :) + gmat(:, :)
+      ! C is positive definite whenever the normalized overlap matrix of the states (W^-1) and
+      ! the energy preconditioner (U^T P0^-1 U) are. The LAPACK Cholesky inversion aborts
+      ! otherwise: there is no fallback to the energy preconditioner alone
+      CALL matrix_invert_local(tidft_env%pp_cinv, m)
+      tidft_env%pp_ready = .TRUE.
+      DEALLOCATE (gmat)
+
+   END SUBROUTINE tidft_pp_build
+
+! **************************************************************************************************
+!> \brief Woodbury correction of the preconditioned step:
+!>  step = -(P0 + U W U^T)^-1 g = step0 - SUM_p a_p Y_p, a = C^-1 b, b_p = -<g, Y_p>
+!> \param tidft_env ...
+!> \param grad gradient of all states
+!> \param step on entry step0 = -P0^-1 g, on exit the corrected step
+!> \par History
+!>       2026.11 created [aeph]
+!>       2026.12 all pairs of states
+! **************************************************************************************************
+   SUBROUTINE tidft_pp_apply(tidft_env, grad, step)
+
+      TYPE(tidft_env_type), INTENT(INOUT)                :: tidft_env
+      TYPE(dbcsr_type), DIMENSION(:, :), INTENT(IN)      :: grad
+      TYPE(dbcsr_type), DIMENSION(:, :), INTENT(INOUT)   :: step
+
+      INTEGER                                            :: ipair, iside, istate, ivar, m
+      REAL(KIND=dp)                                      :: prod
+      REAL(KIND=dp), DIMENSION(:), ALLOCATABLE           :: a, b
+
+      m = tidft_env%pp_npairs
+
+      ALLOCATE (a(m), b(m))
+      b(:) = 0.0_dp
+      DO ipair = 1, m
+         DO iside = 1, 2
+            istate = tidft_env%pp_pair(iside, ipair)
+            IF (istate .LT. tidft_env%pp_first_state) CYCLE
+            CALL tidft_optimizer_mainvar_dot( &
+                    mat_left=grad(istate:istate, :), &
+                    mat_right=tidft_env%mat_pp_y(ipair:ipair, iside, :), &
+                    mat_left_covariant=.TRUE., &
+                    mat_right_covariant=.FALSE., &
+                    dot_product=prod, &
+                    ncols_var=tidft_env%pp_ncols)
+            b(ipair) = b(ipair) - prod
+         ENDDO
+      ENDDO
+      a(:) = MATMUL(tidft_env%pp_cinv(:, :), b(:))
+      DO ipair = 1, m
+         DO iside = 1, 2
+            istate = tidft_env%pp_pair(iside, ipair)
+            IF (istate .LT. tidft_env%pp_first_state) CYCLE
+            DO ivar = 1, 3
+               IF (tidft_env%pp_ncols(ivar) .NE. 0) &
+                  CALL dbcsr_add(step(istate, ivar), tidft_env%mat_pp_y(ipair, iside, ivar), &
+                                 1.0_dp, -a(ipair))
+            ENDDO
+         ENDDO
+      ENDDO
+      DEALLOCATE (a, b)
+
+   END SUBROUTINE tidft_pp_apply
 
 ! **************************************************************************************************
 !> \brief Allocate temporary storage for an optimizer

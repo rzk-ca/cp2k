@@ -240,12 +240,14 @@ CONTAINS
                                 r_val=tidft_env%tidft_optimizer_pcg%lin_search_step_size_guess)
       CALL section_vals_val_get(tidft_pcg_optimizer_section, "CONJUGATOR", &
                                 i_val=tidft_env%tidft_optimizer_pcg%conjugator)
-      CALL section_vals_val_get(tidft_pcg_optimizer_section, "PRECONDITIONER", &
+      CALL section_vals_val_get(tidft_pcg_optimizer_section, "PRECONDITIONER_ENERGY", &
                                 i_val=tidft_env%tidft_optimizer_pcg%preconditioner)
-      ! CINDY 
+      ! CINDY
       CALL section_vals_val_get(tidft_pcg_optimizer_section, "PREC_WEIGHT_OVERLAP", &
                                 r_val=tidft_env%weight_alpha_prec)
-
+      ! aeph: preconditioner of the interstate penalty, added to the energy preconditioner
+      CALL section_vals_val_get(tidft_pcg_optimizer_section, "PRECONDITIONER_PENALTY", &
+                                i_val=tidft_env%prec_penalty)
       penalty_section => section_vals_get_subs_vals(tidft_section, "PENALTY")
 
       CALL section_vals_val_get(penalty_section, &
