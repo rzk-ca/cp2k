@@ -831,6 +831,7 @@ CONTAINS
       penalty_func_new = 0.0_dp
       energy_function = 0.0_dp
       stalled = .FALSE.
+      e0 = 0.0_dp; e_lo = 0.0_dp; g0 = 0.0_dp ! aeph: read by the exit test
 
       DO
 
@@ -908,7 +909,7 @@ CONTAINS
                        gradient_out = optimizer_storage%grad, &
                        gradient_convergence_out = optimizer_storage%grad_convergence )
             ENDIF
-
+            CALL tidft_env%para_env%bcast(loss_components, tidft_env%para_env%source) ! aeph: determinant_local / matrix_invert_local are evaluated rank by rank
             energy_function = loss_components(1)
             penalty_func_new = loss_components(2) + loss_components(3) + loss_components(4) + &
                                loss_components(5)
@@ -933,9 +934,7 @@ CONTAINS
             IF (.NOT. prepare_to_exit) THEN
 
                ! STEP 7: classify the trial point t = next_step_size_guess along the step
-               ! aeph: strong-Wolfe line search (Nocedal-Wright Alg. 3.5/3.6), c2 = LIN_SEARCH_EPS_ERROR;
-               ! aeph: [t_lo, t_hi] brackets a point with sufficient decrease and a small slope
-               ! do not do this in the first iteration
+               ! aeph: strong-Wolfe line search 
                IF (iteration .NE. 0) THEN
 
                   IF (give_up) THEN
@@ -960,8 +959,12 @@ CONTAINS
 
                      line_search = .TRUE.
                      line_search_iteration = line_search_iteration + 1
-                     IF (e1 .GT. e0 + c1*next_step_size_guess*g0 + eps_e .OR. e1 .GT. e_lo + eps_e) THEN
-                        ! no sufficient decrease: t is the upper end of the bracket
+                     ! aeph: Armijo point whose slope points back to t_lo is the upper end even when
+                     ! E(t) < e_lo (EPS_FILTER steps in E can exceed eps_e) from ls_update
+                     IF (.NOT. (e1 .LE. e0 + c1*next_step_size_guess*g0 + eps_e) .OR. &
+                         .NOT. (e1 .LE. e_lo + eps_e) .OR. (g1 .NE. g1) .OR. &
+                         (g1*(next_step_size_guess - t_lo) .GE. 0.0_dp .AND. &
+                          ABS(g1) .GT. optimizer%lin_search_eps_error*ABS(g0))) THEN
                         t_hi = next_step_size_guess
                         e_hi = e1
                         g_hi = g1
@@ -971,14 +974,7 @@ CONTAINS
                         line_search = .FALSE.
                         line_search_iteration = 0
                      ELSE
-                        ! sufficient decrease, slope still large: t becomes the lower end
-                        IF ((bracketed .AND. g1*(t_hi - t_lo) .GE. 0.0_dp) .OR. &
-                            (.NOT. bracketed .AND. g1 .GE. 0.0_dp)) THEN
-                           t_hi = t_lo
-                           e_hi = e_lo
-                           g_hi = g_lo
-                           bracketed = .TRUE.
-                        ENDIF
+                        ! aeph: sufficient decrease and still downhill (g1 < 0, t > t_lo): t becomes the lower end
                         t_prev = t_lo
                         g_prev = g_lo
                         t_lo = next_step_size_guess
