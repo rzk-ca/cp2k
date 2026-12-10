@@ -788,13 +788,19 @@ CONTAINS
       TYPE(tidft_optimizer_storage_type)                 :: optimizer_storage
       CHARACTER(LEN=30)                                  :: iter_type
       INTEGER :: cg_iteration, handle,  iteration, line_search_iteration, &
-         linear_search_type, max_iter, outer_iteration, outer_max_iter, unit_nr
+         max_iter, outer_iteration, outer_max_iter, unit_nr
       LOGICAL                                            :: converged, just_started, line_search, &
                                                             outer_prepare_to_exit, &
-                                                            prepare_to_exit, reset_conjugator
-      REAL(KIND=dp) :: appr_sec_der, beta, denom, denom2, e0, e1, g0, g0sign, g1, g1sign, &
-         grad_norm, line_search_error, energy_function, next_step_size_guess, &
-         obj_function_ispin, objf_diff, objf_new, objf_old, penalty_func_new, step_size, t1, t2
+                                                            prepare_to_exit, reset_conjugator, &
+                                                            bracketed, give_up, stalled
+      REAL(KIND=dp) :: beta, e0, e1, g0, g1, &
+         grad_norm, energy_function, next_step_size_guess, &
+         obj_function_ispin, objf_diff, objf_new, objf_old, penalty_func_new, step_size, t1, t2, &
+         d1, d2, e_hi, e_lo, g_hi, g_lo, g_prev, t_hi, t_lo, t_new, t_prev
+      ! aeph: strong-Wolfe line search: sufficient decrease c1, energy noise eps_e (Ha),
+      ! aeph: trials per direction before going back to the best point
+      REAL(KIND=dp), PARAMETER                           :: c1 = 1.0E-4_dp, eps_e = 1.0E-10_dp
+      INTEGER, PARAMETER                                 :: max_ls_iter = 20
       REAL(KIND=dp), DIMENSION(100)                      :: loss_components
       TYPE(cp_logger_type), POINTER                      :: logger 
 
@@ -823,9 +829,8 @@ CONTAINS
       outer_iteration = 0
       grad_norm = 0.0_dp
       penalty_func_new = 0.0_dp
-      linear_search_type = 1 ! quadratic search
-      !linear_search_type = 2 ! safe restart, no quadratic assumption, takes more steps
       energy_function = 0.0_dp
+      stalled = .FALSE.
 
       DO
 
@@ -841,10 +846,10 @@ CONTAINS
          objf_new = 0.0_dp
          objf_old = 0.0_dp
          objf_diff = 0.0_dp
-         line_search_error = 0.0_dp
          t1 = m_walltime()
          next_step_size_guess = 0.0_dp
          beta = 0.0_dp
+         give_up = .FALSE.
 
          IF (unit_nr > 0) THEN
 
@@ -920,81 +925,71 @@ CONTAINS
 
             converged = (grad_norm .LE. optimizer%eps_error)
             IF (converged .OR. (iteration .GE. max_iter)) THEN
-               prepare_to_exit = .TRUE.
+               ! aeph: never stop on a trial point above the start of its line search
+               IF (iteration .EQ. 0 .OR. objf_new .LE. e0 + eps_e) prepare_to_exit = .TRUE.
             ENDIF
 
             ! it is not time to exit just yet
             IF (.NOT. prepare_to_exit) THEN
 
-               ! check the gradient along the step direction
-               ! and decide whether to switch to the line-search mode
+               ! STEP 7: classify the trial point t = next_step_size_guess along the step
+               ! aeph: strong-Wolfe line search (Nocedal-Wright Alg. 3.5/3.6), c2 = LIN_SEARCH_EPS_ERROR;
+               ! aeph: [t_lo, t_hi] brackets a point with sufficient decrease and a small slope
                ! do not do this in the first iteration
                IF (iteration .NE. 0) THEN
 
-                  ! enforce at least one line search
-                  ! without even checking the error
-                  IF (.NOT. line_search) THEN
+                  IF (give_up) THEN
 
-                     line_search = .TRUE.
-                     line_search_iteration = line_search_iteration + 1
+                     ! the last line search went back to its best point: new direction from here
+                     give_up = .FALSE.
+                     reset_conjugator = .TRUE.
+                     line_search = .FALSE.
+                     line_search_iteration = 0
 
                   ELSE
 
-                     ! check the line-search error and decide whether to
-                     ! change the direction
-                     line_search_error = 0.0_dp
-                     denom = 0.0_dp
-                     denom2 = 0.0_dp
-
-                     ! STEP 7: Line-search error
-                     ! add g_phi and g_I by modifying the function tidft_optimizer_mainvar_dot
+                     e1 = objf_new
+                     g1 = 0.0_dp
                      CALL tidft_optimizer_mainvar_dot( &
                              mat_left = optimizer_storage%grad, &
                              mat_right = optimizer_storage%step, &
                              mat_left_covariant = .TRUE., &
                              mat_right_covariant = .FALSE., &
-                             dot_product = line_search_error, &
+                             dot_product = g1, &
                              ncols_var = tidft_env%e_states(1)%slater_det(1)%ncols_var)
 
-                     CALL tidft_optimizer_mainvar_dot( &
-                             mat_left = optimizer_storage%grad, &
-                             mat_right = optimizer_storage%grad, &
-                             mat_left_covariant = .TRUE., &
-                             mat_right_covariant = .TRUE., &
-                             metric_inv = tidft_env%mat_s_inv, &
-                             dot_product = denom, &
-                             ncols_var = tidft_env%e_states(1)%slater_det(1)%ncols_var)
-
-                     CALL tidft_optimizer_mainvar_dot( &
-                             mat_left = optimizer_storage%step, &
-                             mat_right = optimizer_storage%step, &
-                             mat_left_covariant = .FALSE., &
-                             mat_right_covariant = .FALSE., &
-                             metric = tidft_env%mat_s, &
-                             dot_product = denom2, &
-                             ncols_var = tidft_env%e_states(1)%slater_det(1)%ncols_var)
-
-                     !DO ispin = 1, nspins
-
-                     !   CALL dbcsr_dot(nlmo_env%grad(ispin), step(ispin), tempreal)
-                     !   line_search_error = line_search_error + tempreal
-                     !   CALL dbcsr_dot(nlmo_env%grad(ispin), nlmo_env%grad(ispin), tempreal)
-                     !   denom = denom + tempreal
-                     !   CALL dbcsr_dot(step(ispin), step(ispin), tempreal)
-                     !   denom2 = denom2 + tempreal
-
-                     !ENDDO ! ispin
-
-                     ! cosine of the angle between the step and grad
-                     ! (must be close to zero at convergence)
-                     line_search_error = line_search_error/SQRT(denom)/SQRT(denom2)
-
-                     IF (ABS(line_search_error) .GT. optimizer%lin_search_eps_error) THEN
-                        line_search = .TRUE.
-                        line_search_iteration = line_search_iteration + 1
-                     ELSE
+                     line_search = .TRUE.
+                     line_search_iteration = line_search_iteration + 1
+                     IF (e1 .GT. e0 + c1*next_step_size_guess*g0 + eps_e .OR. e1 .GT. e_lo + eps_e) THEN
+                        ! no sufficient decrease: t is the upper end of the bracket
+                        t_hi = next_step_size_guess
+                        e_hi = e1
+                        g_hi = g1
+                        bracketed = .TRUE.
+                     ELSE IF (ABS(g1) .LE. optimizer%lin_search_eps_error*ABS(g0)) THEN
+                        ! strong Wolfe: accept t
                         line_search = .FALSE.
                         line_search_iteration = 0
+                     ELSE
+                        ! sufficient decrease, slope still large: t becomes the lower end
+                        IF ((bracketed .AND. g1*(t_hi - t_lo) .GE. 0.0_dp) .OR. &
+                            (.NOT. bracketed .AND. g1 .GE. 0.0_dp)) THEN
+                           t_hi = t_lo
+                           e_hi = e_lo
+                           g_hi = g_lo
+                           bracketed = .TRUE.
+                        ENDIF
+                        t_prev = t_lo
+                        g_prev = g_lo
+                        t_lo = next_step_size_guess
+                        e_lo = e1
+                        g_lo = g1
+                     ENDIF
+                     give_up = line_search .AND. (line_search_iteration .GE. max_ls_iter)
+
+                     IF (unit_nr > 0) THEN
+                        WRITE (unit_nr, '(T2,A9,I6,ES13.5,ES16.8,2ES13.5,2L3)') "LS-WOLFE:", &
+                           iteration, next_step_size_guess, e1 - e0, g0, g1, line_search, give_up
                      ENDIF
 
                   ENDIF
@@ -1096,83 +1091,72 @@ CONTAINS
                           mat_right_covariant = .FALSE., &
                           dot_product = g0, &
                           ncols_var = tidft_env%e_states(1)%slater_det(1)%ncols_var)
-                  !DO ispin = 1, nspins
-                  !   CALL dbcsr_dot(nlmo_env%grad(ispin), step(ispin), tempreal)
-                  !   g0 = g0 + tempreal
-                  !ENDDO ! ispin
-                  g0sign = SIGN(1.0_dp, g0) ! sign of g0
-                  IF (linear_search_type .EQ. 1) THEN ! this is quadratic LS
-                     IF (iteration .EQ. 0) THEN
-                        step_size = optimizer%lin_search_step_size_guess
-                     ELSE
-                        IF (next_step_size_guess .LE. 0.0_dp) THEN
-                           step_size = optimizer%lin_search_step_size_guess
-                        ELSE
-                           ! take the last value
-                           ! CINDY: modification-trust previous step, confident to make more aggressive step
-                           !step_size = next_step_size_guess*1.05_dp
-                           ! CHANGE BACK TO PREVIOUS SETTING BELOW AFTER THE O3 TEST
-                           step_size = optimizer%lin_search_step_size_guess
-                        ENDIF
-                     ENDIF
-                  ELSE IF (linear_search_type .EQ. 2) THEN ! this is cautious LS
-                     ! this LS type is designed not to trust quadratic appr
-                     ! so it always restarts from a safe step size
-                     step_size = optimizer%lin_search_step_size_guess
+                  ! aeph: the direction must go downhill, otherwise restart from -P^-1.g
+                  IF (g0 .GE. 0.0_dp) THEN
+                     IF (unit_nr > 0) WRITE (unit_nr, '(T2,A)') "Re-setting conjugator to zero: uphill direction"
+                     CALL tidft_optimizer_mainvar_copy( &
+                             optimizer_storage%step, &
+                             optimizer_storage%prev_minus_prec_grad, &
+                             ncols_var = tidft_env%e_states(1)%slater_det(1)%ncols_var)
+                     beta = 0.0_dp
+                     CALL tidft_optimizer_mainvar_dot( &
+                             mat_left = optimizer_storage%grad, &
+                             mat_right = optimizer_storage%step, &
+                             mat_left_covariant = .TRUE., &
+                             mat_right_covariant = .FALSE., &
+                             dot_product = g0, &
+                             ncols_var = tidft_env%e_states(1)%slater_det(1)%ncols_var)
                   ENDIF
-                  !IF (unit_nr > 0) THEN
-                  IF (.FALSE.) THEN
-                     WRITE (unit_nr, '(T2,A12,A5,4A14)') " ", " ", "Line position", "Line function", &
-                        "Line grad", "Next step"
-                     WRITE (unit_nr, '(T2,A12,I5,4F14.4)') "Line search", cg_iteration, &
-                        0.0_dp, e0, g0, step_size
+                  step_size = optimizer%lin_search_step_size_guess
+                  IF (g0 .GE. 0.0_dp) THEN
+                     ! the preconditioned gradient itself is not downhill: stop
+                     IF (unit_nr > 0) WRITE (unit_nr, '(T2,A)') "Line search stalled: -P^-1.g is not downhill"
+                     stalled = .TRUE.
+                     prepare_to_exit = .TRUE.
+                     step_size = 0.0_dp
                   ENDIF
+                  t_lo = 0.0_dp
+                  e_lo = e0
+                  g_lo = g0
+                  t_hi = 0.0_dp
+                  e_hi = e0
+                  g_hi = g0
+                  t_prev = 0.0_dp
+                  g_prev = g0
+                  bracketed = .FALSE.
                   next_step_size_guess = step_size
                ELSE ! this is not the first line search
-                  e1 = objf_new
-                  g1 = 0.0_dp
-                  CALL tidft_optimizer_mainvar_dot( &
-                          mat_left = optimizer_storage%grad, &
-                          mat_right = optimizer_storage%step, &
-                          mat_left_covariant = .TRUE., &
-                          mat_right_covariant = .FALSE., &
-                          dot_product = g1, &
-                          ncols_var = tidft_env%e_states(1)%slater_det(1)%ncols_var)
-                  !DO ispin = 1, nspins
-                  !   CALL dbcsr_dot(nlmo_env%grad(ispin), step(ispin), tempreal)
-                  !   g1 = g1 + tempreal
-                  !ENDDO ! ispin
-                  g1sign = SIGN(1.0_dp, g1) ! sign of g1
-                  IF (linear_search_type .EQ. 1) THEN
-                     ! we have accumulated some points along this direction
-                     ! use only the most recent g0 (quadratic approximation)
-                     appr_sec_der = (g1 - g0)/step_size
-                     !IF (unit_nr > 0) THEN
-                     !   WRITE (unit_nr, '(A2,7F12.5)') &
-                     !      "DT", e0, e1, g0, g1, appr_sec_der, step_size, -g1/appr_sec_der
-                     !ENDIF
-                     step_size = -g1/appr_sec_der
-                  ELSE IF (linear_search_type .EQ. 2) THEN
-                     ! alternative method for finding step size
-                     ! do not use quadratic approximation, only gradient signs
-                     IF (g1sign .NE. g0sign) THEN
-                        step_size = -step_size/2.0; 
-                     ELSE
-                        step_size = step_size*1.5; 
+                  IF (give_up) THEN
+                     ! no strong-Wolfe point in max_ls_iter trials: go back to the best point
+                     t_new = t_lo
+                     IF (t_lo .EQ. 0.0_dp .AND. beta .EQ. 0.0_dp) THEN
+                        ! not even the preconditioned gradient direction lowers the energy: stop
+                        IF (unit_nr > 0) WRITE (unit_nr, '(T2,A)') "Line search stalled: no decrease along -P^-1.g"
+                        stalled = .TRUE.
+                        prepare_to_exit = .TRUE.
                      ENDIF
+                  ELSE IF (bracketed) THEN
+                     ! cubic interpolation from energies and slopes at both ends, bisection otherwise
+                     t_new = 0.5_dp*(t_lo + t_hi)
+                     d1 = g_lo + g_hi - 3.0_dp*(e_lo - e_hi)/(t_lo - t_hi)
+                     d2 = d1*d1 - g_lo*g_hi
+                     IF (d2 .GE. 0.0_dp) THEN
+                        d2 = SIGN(SQRT(d2), t_hi - t_lo)
+                        IF (ABS(g_hi - g_lo + 2.0_dp*d2) .GT. 0.0_dp) THEN
+                           t_new = t_hi - (t_hi - t_lo)*(g_hi + d2 - d1)/(g_hi - g_lo + 2.0_dp*d2)
+                           ! keep the trial inside the middle 80% of the bracket
+                           IF (ABS(t_new - t_lo) .LT. 0.1_dp*ABS(t_hi - t_lo) .OR. &
+                               ABS(t_new - t_hi) .LT. 0.1_dp*ABS(t_hi - t_lo) .OR. &
+                               (t_new - t_lo)*(t_new - t_hi) .GT. 0.0_dp) t_new = 0.5_dp*(t_lo + t_hi)
+                        ENDIF
+                     ENDIF
+                  ELSE
+                     ! not bracketed yet: secant of the slope, at most 4x per trial
+                     t_new = 4.0_dp*t_lo
+                     IF (g_lo .GT. g_prev) t_new = MIN(t_new, t_lo - g_lo*(t_lo - t_prev)/(g_lo - g_prev))
                   ENDIF
-                  ! end alternative LS types
-                  !IF (unit_nr > 0) THEN
-                  IF (.FALSE.) THEN
-                     WRITE (unit_nr, '(T2,A12,A5,4A14)') " ", " ", "Line position", "Line function", &
-                        "Line grad", "Next step"
-                     WRITE (unit_nr, '(T2,A12,I5,4F14.4)') "Line search", cg_iteration, &
-                        next_step_size_guess, e1, g1, step_size
-                  ENDIF
-                  e0 = e1
-                  g0 = g1
-                  g0sign = g1sign
-                  next_step_size_guess = next_step_size_guess + step_size
+                  step_size = t_new - next_step_size_guess
+                  next_step_size_guess = t_new
                ENDIF
 
                ! STEP 12: Update theta
@@ -1219,6 +1203,11 @@ CONTAINS
          ENDIF
 
          IF (converged .OR. (outer_iteration .GE. outer_max_iter)) THEN
+            outer_prepare_to_exit = .TRUE.
+         ENDIF
+         ! aeph: a stalled line search does not improve with outer restarts
+         IF (stalled) THEN
+            converged = .FALSE.
             outer_prepare_to_exit = .TRUE.
          ENDIF
 
