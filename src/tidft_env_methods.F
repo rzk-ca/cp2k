@@ -38,6 +38,7 @@ MODULE tidft_env_methods
         dbcsr_type_symmetric, dbcsr_print, dbcsr_add_on_diag
    USE input_constants,                 ONLY: &
         use_mom_ref_coac, use_mom_ref_com, use_mom_ref_user, use_mom_ref_zero, &
+        tddfpt_dipole_length, &
         almo_constraint_distance, almo_deloc_none, almo_deloc_xalmo_1diag, &
         almo_domain_layout_atomic, almo_domain_layout_molecular, almo_frz_crystal, &
         almo_mat_distr_molecular, almo_scf_diag, almo_scf_skip, almo_scf_trustr, cg_hager_zhang, &
@@ -82,7 +83,6 @@ CONTAINS
       CALL timeset(routineN, handle)
 
       ALLOCATE (tidft_env)
-      !ALLOCATE (tidft_env%dipole_reference_point(3))
 
       ! get basic quantities from the qs_env
       CALL get_qs_env(qs_env, input=input, dft_control=dft_control)
@@ -191,24 +191,25 @@ CONTAINS
       !CALL section_vals_val_get(tidft_section,"N_EXCITED_STATES",i_rep_val=1, i_vals=tmplist)
       !nmultips = SIZE(tmplist)
       CALL section_vals_val_get(tidft_section, &
+              "DIPOLE_FORM", &
+              i_val=tidft_env%dipole_form)
+      CALL section_vals_val_get(tidft_section, &
               "DIPOLE_REFERENCE_TYPE", &
               i_val=tidft_env%dipole_reference_type)
-      !CALL section_vals_val_get(tidft_section, &
-      !        "DIPOLE_REFERENCE_POINT", &
-      !        explicit=explicit)
-      !IF (explicit) THEN
-      !   CALL section_vals_val_get(tidft_section, &
-      !           "REFERENCE_POINT", r_vals=tidft_env%dipole_reference_point)
-      !   DO jj = 1, 3 
-      !      tidft_env%dipole_reference_point = cp_unit_to_cp2k(&
-      !         tidft_env%dipole_reference_point(jj), "angstrom")
-      !   ENDDO
-      !ELSE
-      !   NULLIFY (tidft_env%dipole_reference_point)
-      !   IF (tidft_env%dipole_reference_type == use_mom_ref_user) THEN
-      !      CPABORT("User-defined reference point should be given explicitly")
-      !   END IF
-      !END IF
+      CALL section_vals_val_get(tidft_section, &
+              "DIPOLE_REFERENCE_POINT", &
+              explicit=explicit)
+      IF (explicit) THEN
+         ! the input parser has converted the point to atomic units
+         CALL section_vals_val_get(tidft_section, &
+                 "DIPOLE_REFERENCE_POINT", r_vals=tidft_env%dipole_reference_point)
+      ELSE
+         NULLIFY (tidft_env%dipole_reference_point)
+         IF (tidft_env%dipole_form == tddfpt_dipole_length .AND. &
+             tidft_env%dipole_reference_type == use_mom_ref_user) THEN
+            CPABORT("DIPOLE_REFERENCE_TYPE USER_DEFINED requires DIPOLE_REFERENCE_POINT")
+         END IF
+      END IF
 
       tidft_pcg_optimizer_section => section_vals_get_subs_vals(tidft_section, &
                                                          "TIDFT_OPTIMIZER_PCG")

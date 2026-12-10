@@ -18,6 +18,7 @@ MODULE input_cp2k_tidft
                                               add_last_numeric
    USE input_constants,                 ONLY: &
         use_mom_ref_coac, use_mom_ref_com, use_mom_ref_user, use_mom_ref_zero, &
+        tddfpt_dipole_length, tddfpt_dipole_velocity, &
         almo_deloc_none, almo_deloc_scf, almo_deloc_x, almo_deloc_x_then_scf, &
         almo_deloc_xalmo_1diag, almo_deloc_xalmo_scf, almo_deloc_xalmo_x, almo_frz_crystal, &
         almo_frz_none, almo_scf_diag, almo_scf_pcg, almo_scf_skip, almo_scf_trustr, atomic_guess, &
@@ -203,9 +204,29 @@ CONTAINS
       CALL section_add_keyword(section, keyword)
       CALL keyword_release(keyword)
 
+      CALL keyword_create(keyword, __LOCATION__, name="DIPOLE_FORM", &
+                          description="Form of the dipole operator in the transition dipole "// &
+                          "moments and oscillator strengths. The Berry-phase form is not "// &
+                          "available for TIDFT.", &
+                          usage="DIPOLE_FORM VELOCITY", &
+                          enum_c_vals=s2a("LENGTH", "VELOCITY"), &
+                          enum_desc=s2a("Position operator relative to the reference point. "// &
+                                        "For non-periodic systems only.", &
+                                        "Gradient operator divided by the excitation energy. "// &
+                                        "The commutators of the position operator with the "// &
+                                        "non-local pseudopotentials and with the exact "// &
+                                        "exchange are neglected."), &
+                          enum_i_vals=(/tddfpt_dipole_length, tddfpt_dipole_velocity/), &
+                          default_i_val=tddfpt_dipole_length)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
       CALL keyword_create(keyword, __LOCATION__, name="DIPOLE_REFERENCE_TYPE", &
                           description="Type of the reference point to calculate electric "// &
-                          "dipole moments using the dipole integrals in the length form.", &
+                          "dipole moments using the dipole integrals in the length form. "// &
+                          "The ground-state component is projected out of the excited "// &
+                          "states, so the transition dipoles depend on the reference "// &
+                          "point only through rounding errors.", &
                           enum_c_vals=s2a("COM", "COAC", "USER_DEFINED", "ZERO"), &
                           enum_desc=s2a("Center of mass", &
                                         "Center of atomic charges", &

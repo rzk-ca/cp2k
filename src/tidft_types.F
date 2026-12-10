@@ -200,9 +200,12 @@ MODULE tidft_types
       TYPE(dbcsr_type), DIMENSION(:), ALLOCATABLE        :: mat_t_gauge_ref
       LOGICAL                                            :: gauge_ref_set = .FALSE.
 
-      ! dipole evaluation
+      ! transition dipoles: form of the operator (length or velocity) and, for the
+      ! length form, the reference point. The user-defined point belongs to the input
+      ! structure (atomic units); it is not associated for the other reference types
+      INTEGER                                            :: dipole_form
       INTEGER                                            :: dipole_reference_type
-      !REAL(kind=dp), DIMENSION(:), POINTER               :: dipole_reference_point
+      REAL(kind=dp), DIMENSION(:), POINTER               :: dipole_reference_point => NULL()
 
       ! Keep some numerical thresholds
       REAL(KIND=dp)                                      :: eps_filter
@@ -279,7 +282,6 @@ CONTAINS
 
       TYPE(tidft_env_type), POINTER                      :: tidft_env
 
-      !DEALLOCATE (tidft_env%dipole_reference_point)
       DEALLOCATE (tidft_env)
 
    END SUBROUTINE tidft_env_release
