@@ -14,7 +14,7 @@ MODULE tidft_types
    USE cp_blacs_env,                    ONLY: cp_blacs_env_type
    USE message_passing,                 ONLY: mp_para_env_type
    USE cp_dbcsr_api,                    ONLY: dbcsr_type
-   USE kinds,                           ONLY: default_path_length, default_string_length, dp
+   USE kinds,                           ONLY: dp
    USE input_section_types,             ONLY: section_vals_type
 #include "./base/base_uses.f90"
 
@@ -165,14 +165,6 @@ MODULE tidft_types
       REAL(KIND=dp)                                      :: intrastate_penalty_coeff
       REAL(KIND=dp),  DIMENSION(:), ALLOCATABLE          :: intrastate_nonorthogonality_penalty_coeff
       REAL(KIND=dp)                                      :: interstate_nonorthogonality_penalty_coeff
-      ! aeph: augmented Lagrangian quadratic penalty coefficient (mu)
-      REAL(KIND=dp)                                      :: augmented_penalty_coeff
-      ! aeph: input value of mu, used to reset each penalty-strength pass
-      REAL(KIND=dp)                                      :: augmented_penalty_coeff0
-      ! aeph: threshold for normalized det(phi), read from PENALTY%EPS_DET
-      REAL(KIND=dp)                                      :: eps_det
-      ! aeph: safeguard ratio tau 
-      REAL(KIND=dp)                                      :: alm_ratio
       REAL(KIND=dp)                                      :: penalty_strength_inc_factor
       REAL(KIND=dp)                                      :: allowed_max_norm_phi_mI
       REAL(KIND=dp)                                      :: initial_guess_random_fraction
@@ -208,9 +200,12 @@ MODULE tidft_types
       TYPE(dbcsr_type), DIMENSION(:), ALLOCATABLE        :: mat_t_gauge_ref
       LOGICAL                                            :: gauge_ref_set = .FALSE.
 
-      ! dipole evaluation
+      ! transition dipoles: form of the operator (length or velocity) and, for the
+      ! length form, the reference point. The user-defined point belongs to the input
+      ! structure (atomic units); it is not associated for the other reference types
+      INTEGER                                            :: dipole_form
       INTEGER                                            :: dipole_reference_type
-      !REAL(kind=dp), DIMENSION(:), POINTER               :: dipole_reference_point
+      REAL(kind=dp), DIMENSION(:), POINTER               :: dipole_reference_point => NULL()
 
       ! Keep some numerical thresholds
       REAL(KIND=dp)                                      :: eps_filter
@@ -287,7 +282,6 @@ CONTAINS
 
       TYPE(tidft_env_type), POINTER                      :: tidft_env
 
-      !DEALLOCATE (tidft_env%dipole_reference_point)
       DEALLOCATE (tidft_env)
 
    END SUBROUTINE tidft_env_release

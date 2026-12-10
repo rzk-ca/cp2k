@@ -18,6 +18,7 @@ MODULE input_cp2k_tidft
                                               add_last_numeric
    USE input_constants,                 ONLY: &
         use_mom_ref_coac, use_mom_ref_com, use_mom_ref_user, use_mom_ref_zero, &
+        tddfpt_dipole_length, tddfpt_dipole_velocity, &
         almo_deloc_none, almo_deloc_scf, almo_deloc_x, almo_deloc_x_then_scf, &
         almo_deloc_xalmo_1diag, almo_deloc_xalmo_scf, almo_deloc_xalmo_x, almo_frz_crystal, &
         almo_frz_none, almo_scf_diag, almo_scf_pcg, almo_scf_skip, almo_scf_trustr, atomic_guess, &
@@ -158,24 +159,13 @@ CONTAINS
       CALL section_add_keyword(section, keyword)
       CALL keyword_release(keyword)
 
-      ! aeph: toggle the second-order augmented Lagrangian interstate term (component 4)
-      CALL keyword_create(keyword, __LOCATION__, name="AUGMENTED_COMPONENT", &
-                          description="Turn on the second-order augmented Lagrangian term for the "// &
-                          "interstate nonorthogonality penalty (loss function component 4). "// &
-                          "Requires INTERSTATE_COMPONENT=.TRUE., else will abort.", &
-                          usage="AUGMENTED_COMPONENT .TRUE.", default_l_val=.FALSE., &
-                          lone_keyword_l_val=.TRUE.)
-      CALL section_add_keyword(section, keyword)
-      CALL keyword_release(keyword)
-
       CALL keyword_create(keyword, __LOCATION__, name="MULTIPLIER_COMPONENT", &
                           description="Turn on the signed-overlap Lagrange multiplier term for the "// &
-                          "interstate orthogonality constraints (loss function component 5). "// &
+                          "interstate orthogonality constraints (loss function component 4). "// &
                           "One multiplier per previously optimized state is updated after each "// &
                           "inner optimization (method of multipliers), so that the states become "// &
                           "orthogonal at a finite INTERSTATE_NON_PENALTY_STRENGTH. "// &
-                          "Requires INTERSTATE_COMPONENT=.TRUE. and STATE_BY_STATE=.TRUE.; "// &
-                          "cannot be combined with AUGMENTED_COMPONENT.", &
+                          "Requires INTERSTATE_COMPONENT=.TRUE. and STATE_BY_STATE=.TRUE.", &
                           usage="MULTIPLIER_COMPONENT .TRUE.", default_l_val=.FALSE., &
                           lone_keyword_l_val=.TRUE.)
       CALL section_add_keyword(section, keyword)
@@ -214,9 +204,29 @@ CONTAINS
       CALL section_add_keyword(section, keyword)
       CALL keyword_release(keyword)
 
+      CALL keyword_create(keyword, __LOCATION__, name="DIPOLE_FORM", &
+                          description="Form of the dipole operator in the transition dipole "// &
+                          "moments and oscillator strengths. The Berry-phase form is not "// &
+                          "available for TIDFT.", &
+                          usage="DIPOLE_FORM VELOCITY", &
+                          enum_c_vals=s2a("LENGTH", "VELOCITY"), &
+                          enum_desc=s2a("Position operator relative to the reference point. "// &
+                                        "For non-periodic systems only.", &
+                                        "Gradient operator divided by the excitation energy. "// &
+                                        "The commutators of the position operator with the "// &
+                                        "non-local pseudopotentials and with the exact "// &
+                                        "exchange are neglected."), &
+                          enum_i_vals=(/tddfpt_dipole_length, tddfpt_dipole_velocity/), &
+                          default_i_val=tddfpt_dipole_length)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
       CALL keyword_create(keyword, __LOCATION__, name="DIPOLE_REFERENCE_TYPE", &
                           description="Type of the reference point to calculate electric "// &
-                          "dipole moments using the dipole integrals in the length form.", &
+                          "dipole moments using the dipole integrals in the length form. "// &
+                          "The ground-state component is projected out of the excited "// &
+                          "states, so the transition dipoles depend on the reference "// &
+                          "point only through rounding errors.", &
                           enum_c_vals=s2a("COM", "COAC", "USER_DEFINED", "ZERO"), &
                           enum_desc=s2a("Center of mass", &
                                         "Center of atomic charges", &
@@ -531,16 +541,6 @@ CONTAINS
       CALL section_add_keyword(section, keyword)
       CALL keyword_release(keyword)
 
-      ! aeph: quadratic penalty coefficient (mu) of the augmented Lagrangian interstate term
-      CALL keyword_create(keyword, __LOCATION__, name="AUGMENTED_PENALTY_STRENGTH", &
-                          description="Quadratic penalty coefficient (mu) of the augmented Lagrangian "// &
-                          "interstate term. Only used when AUGMENTED_COMPONENT is enabled; it is grown "// &
-                          "across outer iterations by PENALTY_STRENGTH_INCREASE_FACTOR.", &
-                          usage="AUGMENTED_PENALTY_STRENGTH 0.5", &
-                          default_r_val=0.5_dp)
-      CALL section_add_keyword(section, keyword)
-      CALL keyword_release(keyword)
-
       CALL keyword_create(keyword, __LOCATION__, name="INTRASTATE_NON_PENALTY_STRENGTH", &
                           description="Strength of the intrastate nonorthogonality penalty term.", &
                           usage="INTRASTATE_NON_PENALTY_STRENGTH 0.5", &
@@ -558,22 +558,6 @@ CONTAINS
                           description="Maximum allowed deviation from orthogonality for electronic states. "// &
                           "measured as the max norm of the off-diagonal elements of the interstate overlap matrix.", &
                           usage="MAX_NORM_PHI_OFF_DIAG 0.01", default_r_val=0.005_dp)
-      CALL section_add_keyword(section, keyword)
-      CALL keyword_release(keyword)
-                  ! aeph: input threshold for normalized det(phi) "EPS_DET" in penalty section
-      CALL keyword_create(keyword, __LOCATION__, name="EPS_DET", &
-                          description="Defers ALM if the normalized interstate overlap determinant "// &
-                          "det(phi) falls under the set threshold. Prevents near-singular interstates.", &
-                          usage="EPS_DET 1.0E-10", &
-                          default_r_val=1.0E-10_dp)
-      CALL section_add_keyword(section, keyword)
-      CALL keyword_release(keyword)
-      ! aeph: added tau as a input keyword 
-      CALL keyword_create(keyword, __LOCATION__, name="AUGMENTED_RATIO", &
-                          description="Grow mu only if the constraint |c| failed to decrease by this "// &
-                          "factor relative to the previous outer iteration (ALM safeguard ratio).", &
-                          usage="AUGMENTED_RATIO 0.25", &
-                          default_r_val=0.25_dp)
       CALL section_add_keyword(section, keyword)
       CALL keyword_release(keyword)
 

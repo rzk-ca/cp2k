@@ -38,6 +38,7 @@ MODULE tidft_env_methods
         dbcsr_type_symmetric, dbcsr_print, dbcsr_add_on_diag
    USE input_constants,                 ONLY: &
         use_mom_ref_coac, use_mom_ref_com, use_mom_ref_user, use_mom_ref_zero, &
+        tddfpt_dipole_length, &
         almo_constraint_distance, almo_deloc_none, almo_deloc_xalmo_1diag, &
         almo_domain_layout_atomic, almo_domain_layout_molecular, almo_frz_crystal, &
         almo_mat_distr_molecular, almo_scf_diag, almo_scf_skip, almo_scf_trustr, cg_hager_zhang, &
@@ -82,7 +83,6 @@ CONTAINS
       CALL timeset(routineN, handle)
 
       ALLOCATE (tidft_env)
-      !ALLOCATE (tidft_env%dipole_reference_point(3))
 
       ! get basic quantities from the qs_env
       CALL get_qs_env(qs_env, input=input, dft_control=dft_control)
@@ -158,25 +158,13 @@ CONTAINS
       CALL section_vals_val_get(tidft_section, &
               "INTERSTATE_COMPONENT", &
               l_val=tidft_env%loss_function_components(3))
-      ! aeph: augmented Lagrangian interstate term toggle (component 4)
-      CALL section_vals_val_get(tidft_section, &
-              "AUGMENTED_COMPONENT", &
-              l_val=tidft_env%loss_function_components(4))
-      ! aeph: ALM (component 4) requires the interstate component (3); abort otherwise
-      IF (tidft_env%loss_function_components(4) .AND. &
-          .NOT. tidft_env%loss_function_components(3)) THEN
-         CPABORT("AUGMENTED_COMPONENT requires INTERSTATE_COMPONENT=.TRUE.")
-      ENDIF
-      ! signed-overlap multiplier term (component 5)
+      ! signed-overlap multiplier term (component 4)
       CALL section_vals_val_get(tidft_section, &
               "MULTIPLIER_COMPONENT", &
               l_val=tidft_env%multiplier_component)
       IF (tidft_env%multiplier_component) THEN
          IF (.NOT. tidft_env%loss_function_components(3)) THEN
             CPABORT("MULTIPLIER_COMPONENT requires INTERSTATE_COMPONENT=.TRUE.")
-         ENDIF
-         IF (tidft_env%loss_function_components(4)) THEN
-            CPABORT("MULTIPLIER_COMPONENT cannot be combined with AUGMENTED_COMPONENT")
          ENDIF
       ENDIF
       CALL section_vals_val_get(tidft_section, &
@@ -203,24 +191,25 @@ CONTAINS
       !CALL section_vals_val_get(tidft_section,"N_EXCITED_STATES",i_rep_val=1, i_vals=tmplist)
       !nmultips = SIZE(tmplist)
       CALL section_vals_val_get(tidft_section, &
+              "DIPOLE_FORM", &
+              i_val=tidft_env%dipole_form)
+      CALL section_vals_val_get(tidft_section, &
               "DIPOLE_REFERENCE_TYPE", &
               i_val=tidft_env%dipole_reference_type)
-      !CALL section_vals_val_get(tidft_section, &
-      !        "DIPOLE_REFERENCE_POINT", &
-      !        explicit=explicit)
-      !IF (explicit) THEN
-      !   CALL section_vals_val_get(tidft_section, &
-      !           "REFERENCE_POINT", r_vals=tidft_env%dipole_reference_point)
-      !   DO jj = 1, 3 
-      !      tidft_env%dipole_reference_point = cp_unit_to_cp2k(&
-      !         tidft_env%dipole_reference_point(jj), "angstrom")
-      !   ENDDO
-      !ELSE
-      !   NULLIFY (tidft_env%dipole_reference_point)
-      !   IF (tidft_env%dipole_reference_type == use_mom_ref_user) THEN
-      !      CPABORT("User-defined reference point should be given explicitly")
-      !   END IF
-      !END IF
+      CALL section_vals_val_get(tidft_section, &
+              "DIPOLE_REFERENCE_POINT", &
+              explicit=explicit)
+      IF (explicit) THEN
+         ! the input parser has converted the point to atomic units
+         CALL section_vals_val_get(tidft_section, &
+                 "DIPOLE_REFERENCE_POINT", r_vals=tidft_env%dipole_reference_point)
+      ELSE
+         NULLIFY (tidft_env%dipole_reference_point)
+         IF (tidft_env%dipole_form == tddfpt_dipole_length .AND. &
+             tidft_env%dipole_reference_type == use_mom_ref_user) THEN
+            CPABORT("DIPOLE_REFERENCE_TYPE USER_DEFINED requires DIPOLE_REFERENCE_POINT")
+         END IF
+      END IF
 
       tidft_pcg_optimizer_section => section_vals_get_subs_vals(tidft_section, &
                                                          "TIDFT_OPTIMIZER_PCG")
@@ -255,18 +244,13 @@ CONTAINS
                                 r_val=tidft_env%interstate_nonorthogonality_penalty_coeff)
       tidft_env%interstate_nonorthogonality_penalty_coeff = &
          ABS(tidft_env%interstate_nonorthogonality_penalty_coeff)
-      !aeph store the input tau for per-pass reset in penalty_strength_variation
-      CALL section_vals_val_get(penalty_section, "AUGMENTED_RATIO", &
-                          r_val=tidft_env%alm_ratio)
-      tidft_env%alm_ratio = ABS(tidft_env%alm_ratio)
-      ! aeph: augmented Lagrangian quadratic penalty coefficient (mu)
-      CALL section_vals_val_get(penalty_section, &
-                                "AUGMENTED_PENALTY_STRENGTH", &
-                                r_val=tidft_env%augmented_penalty_coeff)
-      tidft_env%augmented_penalty_coeff = &
-         ABS(tidft_env%augmented_penalty_coeff)
-      ! aeph: store the input mu for per-pass reset in penalty_strength_variation
-      tidft_env%augmented_penalty_coeff0 = tidft_env%augmented_penalty_coeff
+      ! The multipliers are updated in steps proportional to the penalty strength, so they
+      ! would never change with a zero strength, and the gradient of the multiplier term
+      ! is folded into a factor that divides by the strength
+      IF (tidft_env%multiplier_component .AND. &
+          tidft_env%interstate_nonorthogonality_penalty_coeff .LE. 0.0_dp) THEN
+         CPABORT("MULTIPLIER_COMPONENT requires a positive INTERSTATE_NON_PENALTY_STRENGTH")
+      ENDIF
       CALL section_vals_val_get(penalty_section, &
                                 "INTRASTATE_NON_PENALTY_STRENGTH", &
                                 r_val=tidft_env%intrastate_penalty_coeff)
@@ -276,12 +260,6 @@ CONTAINS
       CALL section_vals_val_get(penalty_section, &
                                 "MAX_NORM_PHI_OFF_DIAG", &
                                 r_val=tidft_env%allowed_max_norm_phi_mI)
-      ! aeph: read "EPS_DET", the threshold for normalized det(phi)
-      CALL section_vals_val_get(penalty_section, &
-                                "EPS_DET", &
-                                r_val=tidft_env%eps_det)
-      ! aeph: same abs as previous penalties                          
-      tidft_env%eps_det = ABS(tidft_env%eps_det)
 
       ! CINDY 
       CALL section_vals_val_get(penalty_section, "NSTEPS_STRENGTH", &
@@ -451,6 +429,10 @@ CONTAINS
 
       ALLOCATE(tidft_env%e_states(nstates))
       ALLOCATE(tidft_env%mat_phi_spin(nstates,nstates,nspins))
+      ! Not all elements are computed: the state-by-state optimization fills the block of the
+      ! states optimized so far, and a spin channel without electrons is skipped. One is the
+      ! determinant of an empty overlap matrix, the correct value for such a channel
+      tidft_env%mat_phi_spin(:,:,:) = 1.0_dp
       ALLOCATE(tidft_env%mat_phi(nstates,nstates))
       ALLOCATE(tidft_env%mat_phi_inv(nstates,nstates))
       ! signed-overlap multipliers (one per state, used for states J < current I)

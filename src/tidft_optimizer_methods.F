@@ -45,7 +45,8 @@ MODULE tidft_optimizer_methods
         tidft_prec_zero, tidft_prec_s, tidft_prec_h_s, tidft_prec_qhq_s, tidft_prec_qhq_qsq, &
         tidft_prec_penalty_gauss_newton
    USE iterate_matrix,                  ONLY: determinant
-   USE kinds,                           ONLY: default_path_length, default_string_length, dp
+   USE kinds,                           ONLY: default_path_length,&
+                                              dp
    USE machine,                         ONLY: m_walltime
    USE message_passing,                 ONLY: mp_comm_type
    USE qs_environment_types,            ONLY: get_qs_env,&
@@ -115,10 +116,8 @@ CONTAINS
       TYPE(cp_logger_type), POINTER                      :: logger
       TYPE(qs_energy_type), POINTER                      :: qs_energy
       REAL(KIND=dp), DIMENSION(:), ALLOCATABLE           :: save_initial_intra
-      REAL(KIND=dp)                                      :: save_initial_inter, new_det_deviation 
-      REAL(KIND=dp)                                      :: warm_inter ! aeph: warm-start lambda across states
+      REAL(KIND=dp)                                      :: save_initial_inter, new_det_deviation
       LOGICAL, DIMENSION(:), ALLOCATABLE                 :: save_component_flags
-   
 
       ! get a useful output_unit
       logger => cp_get_default_logger()
@@ -137,7 +136,6 @@ CONTAINS
 
          save_initial_intra(:) = tidft_env%intrastate_nonorthogonality_penalty_coeff(:)
          save_initial_inter = tidft_env%interstate_nonorthogonality_penalty_coeff
-         warm_inter = save_initial_inter !aeph: initialize from input
 
          DO current_no_of_states = 1, nstates
 
@@ -165,23 +163,15 @@ CONTAINS
                save_component_flags(:)=tidft_env%loss_function_components(:)
                tidft_env%loss_function_components(1) = .FALSE. ! energy is off
                tidft_env%loss_function_components(2:3) = .TRUE. ! nonorthogonality penalty is on
-               !aeph: When component(3) True component (4) will restore from initial
-               tidft_env%loss_function_components(4) = save_component_flags(4)
-               
-               CALL penalty_strength_variation(qs_env, tidft_env)
 
-               ! aeph: capture lambda from pre-orth before restoring flags
-               IF (tidft_env%loss_function_components(4) .AND. &
-                   tidft_env%loss_function_components(3)) THEN
-                  warm_inter = tidft_env%interstate_nonorthogonality_penalty_coeff
-               ENDIF
+               CALL penalty_strength_variation(qs_env, tidft_env)
 
                tidft_env%loss_function_components(:)=save_component_flags(:)
 
                tidft_env%intrastate_nonorthogonality_penalty_coeff(:) = &
                   save_initial_intra(:)
                tidft_env%interstate_nonorthogonality_penalty_coeff = &
-                  warm_inter
+                  save_initial_inter
 
             ENDIF
 
@@ -204,18 +194,10 @@ CONTAINS
 
                save_component_flags(:)=tidft_env%loss_function_components(:)
                tidft_env%loss_function_components(3) = .FALSE.
-               tidft_env%loss_function_components(4) = .FALSE.
-               !aeph clearing of component (4) ALM
+
             ENDIF
 
             CALL penalty_strength_variation(qs_env, tidft_env)
-
-            ! aeph: capture lambda from main pass for the next state
-            IF (current_no_of_states .GE. 2 .AND. &
-                tidft_env%loss_function_components(4) .AND. &
-                tidft_env%loss_function_components(3)) THEN
-               warm_inter = tidft_env%interstate_nonorthogonality_penalty_coeff
-            ENDIF
 
             IF (current_no_of_states .EQ. 1) THEN
                tidft_env%loss_function_components(:)=save_component_flags(:)
@@ -224,7 +206,7 @@ CONTAINS
             tidft_env%intrastate_nonorthogonality_penalty_coeff(:) = &
                save_initial_intra(:)
             tidft_env%interstate_nonorthogonality_penalty_coeff = &
-               warm_inter
+               save_initial_inter
 
             ! CINDY: clean mem after each state
 !            IF (current_no_of_states .GE. 2) THEN
@@ -264,10 +246,6 @@ CONTAINS
          routineP = moduleN//':'//routineN
 
       CHARACTER(LEN=59)                                  :: print_string
-      !aeph: tau is now in tidft_env%alm_ratio
-      LOGICAL                                            :: alm_on, alm_deferred ! aeph
-      !aeph: declare to write eps_det value when it aborts 
-      CHARACTER(LEN=default_path_length)                 :: errmsg ! aeph: 1024 char longer msg 
       INTEGER                                            :: unit_nr, istep, &
                                                             iteration, first_state, &
                                                             stateI
@@ -277,17 +255,13 @@ CONTAINS
                                                             current_eps_scf, &
                                                             interAlpha, interBeta, &
                                                             interCP1, interCP2, &
-                                                            interDEV1, interDEV2, &
-                                                            constraint_c, & ! aeph
-                                                            constraint_c_prev ! aeph: previous outer-iter dummy |c|
+                                                            interDEV1, interDEV2
       ! signed-overlap multiplier method
       LOGICAL                                            :: mult_on
       INTEGER                                            :: stateJ, cur_state, ispin, &
                                                             idet, nmos
       REAL(KIND=dp)                                      :: residual, residual_prev, &
                                                             gauge_sign, lambda_dual
-      ! aeph: the det(phi) threshold is read from input (tidft_env%eps_det, default 1.0E-10)
-      !REAL(KIND=dp), PARAMETER                           :: tau_c  ! aeph: ALM decrease ratio for mu in tidft_env%alm_decrease_ratio
       TYPE(cp_logger_type), POINTER                      :: logger
       TYPE(qs_energy_type), POINTER                      :: qs_energy
       REAL(KIND=dp), DIMENSION(:), ALLOCATABLE           :: grad_penalty_update
@@ -321,7 +295,6 @@ CONTAINS
       ! loop over the orthogonalization penalty strength
       ! vary both intra and inter strengths together
       iteration = 0
-      constraint_c_prev = -1.0_dp ! aeph: initial, no previous |c| yet
       ! signed-overlap multiplier method: active only for excited states
       ! (previous states are frozen in the state-by-state optimization)
       mult_on = tidft_env%multiplier_component .AND. &
@@ -333,14 +306,6 @@ CONTAINS
       gauge_sign = 1.0_dp
       tidft_env%overlap_multipliers(:) = 0.0_dp
       tidft_env%gauge_ref_set = .FALSE.
-      ! aeph: we reset mu to the input value at each penalty-strength pass (per state)
-      IF (tidft_env%loss_function_components(4) .AND. &
-         tidft_env%loss_function_components(3)) THEN
-         IF (.NOT. tidft_env%state_by_state .OR. tidft_env%nstates .LE. 2) THEN
-            tidft_env%augmented_penalty_coeff = tidft_env%augmented_penalty_coeff0
-         ENDIF
-      ENDIF
-      ! aeph same condition for both components (3) (4)
       DO
          iteration = iteration + 1
 
@@ -383,11 +348,6 @@ CONTAINS
                      tidft_env%overlap_multipliers(stateJ)
                ENDDO
             ENDIF
-            IF (tidft_env%loss_function_components(4) .AND. &
-                tidft_env%loss_function_components(3)) THEN
-               WRITE (unit_nr, '(T2,A49,F30.10)') "Augmented penalty strength:", &
-                  tidft_env%augmented_penalty_coeff
-            ENDIF
             WRITE (unit_nr, '(T2,A49,F30.10)') "INTERstate penalty update factor:", &
                ABS(tidft_env%penalty_strength_inc_factor)
             WRITE (unit_nr, '(T2,A49,F30.10)') "Current SCF convergence criterion:" , &
@@ -412,22 +372,7 @@ CONTAINS
                  qs_env=qs_env, &
                  tidft_env=tidft_env, &
                  optimizer=tidft_env%tidft_optimizer_pcg)
-         ! aeph:  The constraint is measurable only when det(Phi) is above EPS_DET; otherwise it uses 
-         ! in ALM warm-up and behave like the plain penalty method.
-         alm_on = tidft_env%loss_function_components(4) .AND. &
-                  tidft_env%loss_function_components(3)
-         alm_deferred = .FALSE.
-         IF (alm_on) THEN
-            IF (tidft_env%det_mat_phi .GE. tidft_env%eps_det) THEN
-               constraint_c = -LOG(tidft_env%det_mat_phi)
-            ELSE
-               alm_deferred = .TRUE.
-               IF (unit_nr > 0) THEN
-                  WRITE (unit_nr, '(T2,A,ES12.5,A)') "WARNING: det(Phi)=", &
-                     tidft_env%det_mat_phi, " below EPS_DET; ALM warm-up."
-               ENDIF
-            ENDIF
-         ENDIF         
+
          IF (unit_nr > 0) THEN
             WRITE (unit_nr, '(T2,A19,F30.10,F30.10)') "CP-DEVIATION:", &
                tidft_env%interstate_nonorthogonality_penalty_coeff, &
@@ -441,30 +386,12 @@ CONTAINS
                WRITE (unit_nr, '(T2,A19,ES30.6,ES30.6)') "ROW-RESIDUAL, C_I:", &
                   tidft_env%multiplier_residual, tidft_env%schur_constraint
             ENDIF
-            IF (tidft_env%loss_function_components(4) .AND. &
-               tidft_env%loss_function_components(3)) THEN
-               !aeph:  det_mat_phi already checked / deferred if < eps_det later; for print, guard:
-               IF (tidft_env%det_mat_phi .GT. 0.0_dp) THEN
-                  WRITE (unit_nr, '(T2,A33,F23.10,F23.10)') "Augmented constraint=-ln(detPhi):", &
-                     tidft_env%augmented_penalty_coeff, &
-                     -LOG(tidft_env%det_mat_phi)
-               ENDIF
-            ENDIF
-
          ENDIF
 
          ! INTER term condition: Check whether the determinant of PHI is sufficiently close to 1
          ! UPDATE: Use max norm of (normalized phi - I) instead of
          ! determinant as a convergence criterion that does not depend
          ! on the number of excited states
-!         IF ( iteration .GE. tidft_env%nsteps_penalty_strength .AND. &
-!              ( tidft_env%max_norm_mat_phi_mI .LE. tidft_env%allowed_max_norm_phi_mI &
-!              .OR. .NOT.tidft_env%loss_function_components(3) ) ) THEN
-!            EXIT
-!         ENDIF
-         ! aeph: original waits until NSTEPS_STRENGTH, then checks |Phi-I|_max;
-         ! aeph: ALM exits as soon as the constraint is satisfied, but only
-         ! aeph: after a final pass at the tight EPS_ERROR (jump to it if still loose)
          IF (mult_on) THEN
             ! signed-overlap multiplier method: converged when the current-row
             ! residual is below the threshold and the orbitals are tightly converged
@@ -477,28 +404,13 @@ CONTAINS
                CPWARN("MULTIPLIER_MAX_ITER reached before the interstate constraint was satisfied")
                EXIT
             ENDIF
-         ELSE
-            IF (tidft_env%max_norm_mat_phi_mI .LE. tidft_env%allowed_max_norm_phi_mI &
-                .OR. .NOT. tidft_env%loss_function_components(3)) THEN
-               IF (tidft_env%loss_function_components(4)) THEN
-                  IF (current_eps_scf .LE. save_eps_scf*(1.0_dp + 1.0E-12_dp)) THEN
-                     EXIT
-                  ELSE
-                     ! aeph: constraint ok but orbitals only loosely converged;
-                     ! aeph: skip penalty updates and re-polish at the tight tolerance
-                     current_eps_scf = save_eps_scf
-                     CYCLE
-                  ENDIF
-               ELSE IF (iteration .GE. tidft_env%nsteps_penalty_strength) THEN
-                  EXIT
-               ENDIF
-            ENDIF
+         ELSE IF (iteration .GE. tidft_env%nsteps_penalty_strength .AND. &
+                  (tidft_env%max_norm_mat_phi_mI .LE. tidft_env%allowed_max_norm_phi_mI &
+                   .OR. .NOT. tidft_env%loss_function_components(3))) THEN
+            EXIT
          ENDIF
 
-         ! aeph: inexact ALM - the dual step only needs the primal solve to be
-         ! about as accurate as the current constraint violation. Converging
-         ! orbitals beyond |c| wastes PCG iterations: the next lambda update
-         ! moves the minimum by that much anyway.
+         ! INTRA term condition: EPS_SCF should not be lower than the default SCF
          IF (mult_on) THEN
             ! inexact method of multipliers: the next inner optimization is
             ! converged to a fraction of the current residual, never looser
@@ -511,17 +423,9 @@ CONTAINS
                                     MIN(current_eps_scf, &
                                         tidft_env%multiplier_inner_tol_factor * residual))
             ENDIF
-         ELSE IF (alm_on .AND. .NOT. alm_deferred) THEN
-            current_eps_scf = MAX(save_eps_scf, &
-                                 MIN(tidft_env%loose_eps_scf, ABS(constraint_c)))
          ELSE IF (iteration .LT. tidft_env%nsteps_penalty_strength) THEN
             current_eps_scf = current_eps_scf * ABS(beta)
          ENDIF
-
-         ! INTRA term condition: EPS_SCF should not be lower than the default SCF
-         !IF (iteration .LT. tidft_env%nsteps_penalty_strength) THEN
-            !current_eps_scf = current_eps_scf * ABS(beta)
-         !ENDIF
 
          ! Update the INTRAstate penalty strength by adding the gradient wrt Cp
          ! The gradient is the values of the constraint
@@ -556,10 +460,6 @@ CONTAINS
          ENDIF
 
          g_max_interstate = 1.0E+3_dp
-         ! aeph: augmented Lagrangian dual update. Active when component 4
-         ! is on; component 3 controls the linear interstate term separately
-         ! aeph: Compare component (3) (4) both of them need to be present 
-
          IF (mult_on) THEN
             ! gauge-sign guard: flip the multipliers if the orbitals of the
             ! current state changed sign since the last dual update
@@ -592,43 +492,23 @@ CONTAINS
                   ABS(tidft_env%penalty_strength_inc_factor)
             ENDIF
             residual_prev = residual
-         ELSE IF (alm_on .AND. .NOT. alm_deferred) THEN
-            !aeph: ALM active dual ascent step
-            tidft_env%interstate_nonorthogonality_penalty_coeff = &
-               tidft_env%interstate_nonorthogonality_penalty_coeff + &
-               tidft_env%augmented_penalty_coeff * constraint_c
-            IF (constraint_c_prev .GE. 0.0_dp .AND. &
-               ABS(constraint_c) .GT. tidft_env%alm_ratio * constraint_c_prev) THEN
-               tidft_env%augmented_penalty_coeff = &
-                  tidft_env%augmented_penalty_coeff * &
+         ELSE
+            ! plain penalty method: multiplicative growth of the strength
+            IF (0.EQ.1) THEN
+               interAlpha = ( LOG(interDEV2/interDEV1) )/( LOG(interCP2/interCP1) )
+               interBeta = LOG(interDEV2) - interAlpha * LOG(interCP2)
+               tidft_env%interstate_nonorthogonality_penalty_coeff = &
+                  EXP(( LOG(tidft_env%allowed_max_norm_phi_mI/2.0_dp) - interBeta ) / interAlpha)
+               ! Limit the multiplicative increase
+               IF (tidft_env%interstate_nonorthogonality_penalty_coeff .GT. interCP2 * g_max_interstate) &
+                  tidft_env%interstate_nonorthogonality_penalty_coeff = interCP2 * g_max_interstate
+            ELSE
+               ! Use the user-provided update factor
+               tidft_env%interstate_nonorthogonality_penalty_coeff = &
+                  tidft_env%interstate_nonorthogonality_penalty_coeff * &
                   ABS(tidft_env%penalty_strength_inc_factor)
             ENDIF
-            constraint_c_prev = ABS(constraint_c)
-      ELSE
-            ! aeph: warm-up (alm_on but deferred) OR plain penalty (alm off)
-            IF (alm_on) THEN
-               IF (iteration .GT. tidft_env%nsteps_penalty_strength) THEN
-                  WRITE (errmsg, '(A,I0,A)') &
-                     "det(Phi) below EPS_DET after ", iteration, " iterations."
-                  CPABORT(TRIM(errmsg))
-               ENDIF
-            ENDIF
-            ! aeph: multiplicative lambda growth — plain penalty method
-         IF (0.EQ.1) THEN
-            interAlpha = ( LOG(interDEV2/interDEV1) )/( LOG(interCP2/interCP1) )
-            interBeta = LOG(interDEV2) - interAlpha * LOG(interCP2)
-            tidft_env%interstate_nonorthogonality_penalty_coeff = &
-               EXP(( LOG(tidft_env%allowed_max_norm_phi_mI/2.0_dp) - interBeta ) / interAlpha)
-            ! Limit the multiplicative increase
-            IF (tidft_env%interstate_nonorthogonality_penalty_coeff .GT. interCP2 * g_max_interstate) &
-               tidft_env%interstate_nonorthogonality_penalty_coeff = interCP2 * g_max_interstate
-         ELSE
-            ! Use the user-provided update factor
-            tidft_env%interstate_nonorthogonality_penalty_coeff = &
-               tidft_env%interstate_nonorthogonality_penalty_coeff * &
-               ABS(tidft_env%penalty_strength_inc_factor)
          ENDIF
-      ENDIF ! aeph: end augmented and original branch commented
 
       ENDDO
       DEALLOCATE(grad_penalty_update)
@@ -905,8 +785,7 @@ CONTAINS
             ENDIF
 
             energy_function = loss_components(1)
-            penalty_func_new = loss_components(2) + loss_components(3) + loss_components(4) + &
-                               loss_components(5)
+            penalty_func_new = loss_components(2) + loss_components(3) + loss_components(4)
             objf_new = SUM(loss_components)
 
             ! STEP 6: Convergence
@@ -1265,8 +1144,7 @@ CONTAINS
 
       CHARACTER(LEN=default_path_length)                 :: file_name, project_name
       CHARACTER(LEN=30)                                  :: spinString
-      !aeph: declare to write eps_det value when it aborts 
-      CHARACTER(LEN=default_path_length)                 :: errmsg !aeph: 1024 chars, longer msg 
+      CHARACTER(LEN=default_path_length)                 :: errmsg
       INTEGER                                            :: handle, iaspc, ispin, istore, naspc, &
                                                             nspins, unit_nr, nmos_stateI, &
                                                             stateI, ivar, nstates, idet, &
@@ -1284,8 +1162,6 @@ CONTAINS
                                                             state_energy, obj_energy, &
                                                             interstate_nonorthogonality_penalty, &
                                                             intrastate_nonorthogonality_penalty, &
-                                                            augmented_nonorthogonality_penalty, &
-                                                            constraint_c, lambda_eff, &
                                                             DetDiagonalSigma, penalty_stateI, &
                                                             DetDiagonalPhi, &
                                                             determinant_spd, &
@@ -1293,8 +1169,6 @@ CONTAINS
                                                             mult_pair_factor, mult_self_factor, &
                                                             pp_coef, pp_s
       INTEGER                                            :: pp_ipair, pp_iside
-      ! aeph: old floor for det(Phi) 
-      !REAL(KIND=dp), PARAMETER                          :: eps_det = 1.0E-10_dp
       TYPE(cp_logger_type), POINTER                      :: logger
       TYPE(dbcsr_distribution_type)                      :: dist
       TYPE(qs_rho_type), POINTER                         :: rho
@@ -1311,9 +1185,7 @@ CONTAINS
       TYPE(qs_energy_type), POINTER                      :: qs_energy
       LOGICAL                                            :: energy_component, &
                                                             interstate_penalty_component, &
-                                                            intrastate_penalty_component, & 
-                                                            augmented_penalty_component,  &
-                                                            alm_active, & ! aeph: ALM gate warm up
+                                                            intrastate_penalty_component, &
                                                             multiplier_term_on, &
                                                             not_evaluated, pp_capture_now
 
@@ -1385,7 +1257,6 @@ CONTAINS
       energy_component=tidft_env%loss_function_components(1)
       intrastate_penalty_component=tidft_env%loss_function_components(2)
       interstate_penalty_component=tidft_env%loss_function_components(3)
-      augmented_penalty_component=tidft_env%loss_function_components(4) ! aeph
       ! signed-overlap multiplier term for the current state (state-by-state only)
       multiplier_term_on = tidft_env%multiplier_component .AND. &
                            interstate_penalty_component .AND. &
@@ -1817,10 +1688,6 @@ CONTAINS
       loss_components_out(2) = intrastate_nonorthogonality_penalty
 
       interstate_nonorthogonality_penalty = 0.0_dp
-      ! aeph: augmented Lagrangian term init
-      augmented_nonorthogonality_penalty = 0.0_dp
-      constraint_c = 0.0_dp
-      lambda_eff = tidft_env%interstate_nonorthogonality_penalty_coeff
       tidft_env%grad_wrt_inter_penalty_coeff = 0.0_dp
       IF (interstate_penalty_component) THEN 
       !! compute interstate nonorthogonality penalty
@@ -1899,14 +1766,6 @@ CONTAINS
             CPABORT(TRIM(errmsg))
          ENDIF
 
-         alm_active = augmented_penalty_component .AND. &
-             (tidft_env%det_mat_phi .GE. tidft_env%eps_det)
-         IF (augmented_penalty_component .AND. .NOT. alm_active &
-            .AND. unit_nr > 0) THEN
-            WRITE (unit_nr, '(T2,A,ES12.5,A)') "WARNING: det(Phi)=", &
-               tidft_env%det_mat_phi, " below EPS_DET; ALM warm-up."
-         ENDIF
-
          CALL max_norm_phi_minusI(tidft_env%mat_phi, tidft_env%max_norm_mat_phi_mI, nstates)
 
          ! Print phi matrix
@@ -1922,28 +1781,11 @@ CONTAINS
             ENDDO
          ENDIF
 
-         ! aeph: when augmented component is off use the original unmodified expression;
-         IF (alm_active) THEN ! aeph: warm-up gate
-            constraint_c = -LOG(tidft_env%det_mat_phi) ! aeph: No max value 
-            interstate_nonorthogonality_penalty = &
-               tidft_env%interstate_nonorthogonality_penalty_coeff * constraint_c ! aeph
-         ELSE ! aeph: original
-            interstate_nonorthogonality_penalty = &
-               - tidft_env%interstate_nonorthogonality_penalty_coeff * LOG(tidft_env%det_mat_phi) 
-         ENDIF ! aeph
-
-         ! aeph: augmented Lagrangian quadratic term (mu/2)*c^2 and the
-         ! effective uncapped multiplier lambda_eff = lambda + mu*c
-         IF (alm_active) THEN ! aeph: warm-up gate
-            augmented_nonorthogonality_penalty = &
-               0.5_dp * tidft_env%augmented_penalty_coeff * constraint_c**2
-            lambda_eff = tidft_env%interstate_nonorthogonality_penalty_coeff + &
-               tidft_env%augmented_penalty_coeff * constraint_c
-         ENDIF
+         interstate_nonorthogonality_penalty = &
+            - tidft_env%interstate_nonorthogonality_penalty_coeff * LOG(tidft_env%det_mat_phi)
 
          ! Save the gradient wrt to the interstate penalty coefficient
-         tidft_env%grad_wrt_inter_penalty_coeff = interstate_nonorthogonality_penalty / &
-            tidft_env%interstate_nonorthogonality_penalty_coeff
+         tidft_env%grad_wrt_inter_penalty_coeff = -LOG(tidft_env%det_mat_phi)
 
          ! Phi^-1 is needed by the gradient and by the multiplier term
          tidft_env%mat_phi_inv(:,:)=tidft_env%mat_phi(:,:)
@@ -1970,8 +1812,7 @@ CONTAINS
 
       ! Pass the result up
       loss_components_out(3) = interstate_nonorthogonality_penalty
-      loss_components_out(4) = augmented_nonorthogonality_penalty ! aeph
-      loss_components_out(5) = multiplier_term
+      loss_components_out(4) = multiplier_term
 
       !!!!!!!!!!!!!!!!!!!!!!!!!
       ! GRADIENT CALCULATIONS
@@ -2049,7 +1890,8 @@ CONTAINS
       pp_capture_now = tidft_env%pp_capture .AND. &
                        (tidft_env%prec_penalty .EQ. tidft_prec_penalty_gauss_newton) .AND. &
                        interstate_penalty_component .AND. &
-                       (nstates .GE. 2) .AND. (lambda_eff .GT. 0.0_dp)
+                       (nstates .GE. 2) .AND. &
+                       (tidft_env%interstate_nonorthogonality_penalty_coeff .GT. 0.0_dp)
       tidft_env%pp_capture = .FALSE.
       IF (pp_capture_now) CALL tidft_pp_init(tidft_env, first_state, nstates, gradient_out)
       DO stateI = first_state, nstates
@@ -2383,13 +2225,13 @@ CONTAINS
                                  IF (nspins .EQ. 1) opposite_spin = 1
                                  ! Weight of the pair term: the penalty part (Phi^-1)_JI plus
                                  ! the multiplier part mu_J/SQRT(Phi_II*Phi_JJ), folded into the
-                                 ! overall factor -2*lambda_eff applied below
+                                 ! overall factor -2*lambda applied below
                                  mult_pair_factor = 0.0_dp
                                  IF (multiplier_term_on .AND. stateJ .LT. stateI) THEN
                                     mult_pair_factor = tidft_env%overlap_multipliers(stateJ) / &
                                        SQRT(tidft_env%mat_phi(stateI,stateI) * &
                                             tidft_env%mat_phi(stateJ,stateJ)) / &
-                                       (-2.0_dp * lambda_eff)
+                                       (-2.0_dp * tidft_env%interstate_nonorthogonality_penalty_coeff)
                                  ENDIF
                                  ! S.T_Jindex
                                  ! RZK-WARNING: optimize N^2 re-evaluations to N
@@ -2464,17 +2306,14 @@ CONTAINS
                      IF ( .NOT.(tidft_env%triplet_correction .AND. idet.EQ.1) ) THEN
 
                         ! Normalization term: 2*lambda from the penalty minus SUM_J mu_J*g_IJ
-                        ! from the multiplier term, folded into the factor -2*lambda_eff below
+                        ! from the multiplier term, folded into the factor -2*lambda below
                         mult_self_factor = 1.0_dp
                         IF (multiplier_term_on) &
-                           mult_self_factor = 1.0_dp - multiplier_term/(2.0_dp*lambda_eff)
+                           mult_self_factor = 1.0_dp - multiplier_term/ &
+                                              (2.0_dp*tidft_env%interstate_nonorthogonality_penalty_coeff)
                         CALL dbcsr_add(mat_g_inter(stateI, ispin), STsiginv, 1.0_dp, -mult_self_factor)
-                        ! aeph: original scaling kept for reference/testing
-                        !CALL dbcsr_scale(mat_g_inter(stateI, ispin), &
-                        !        -2.0_dp*tidft_env%interstate_nonorthogonality_penalty_coeff)
-                        ! aeph: scale by effective ALM multiplier (lambda_eff == lambda when augmented off)
-                        CALL dbcsr_scale(mat_g_inter(stateI, ispin), & 
-                                -2.0_dp*lambda_eff)
+                        CALL dbcsr_scale(mat_g_inter(stateI, ispin), &
+                                -2.0_dp*tidft_env%interstate_nonorthogonality_penalty_coeff)
 
                         DO ivar = 1, 3
                            IF (tidft_env%e_states(stateI)%slater_det(1)%ncols_var(ivar).NE.0) THEN
@@ -2526,7 +2365,7 @@ CONTAINS
       DEALLOCATE(gradient_temp)
       ! aeph: Gauss newton weight
       IF (pp_capture_now) THEN
-         CALL tidft_pp_set_winv(tidft_env, lambda_eff, nstates)
+         CALL tidft_pp_set_winv(tidft_env, tidft_env%interstate_nonorthogonality_penalty_coeff, nstates)
          tidft_env%pp_have_u = .TRUE.
       ENDIF
       ! CINDY: compute energy grad component norm
@@ -2544,7 +2383,9 @@ CONTAINS
             tidft_env%e_states(1)%slater_det(1)%ncols_var, &
             metric_inv = tidft_env%mat_s_inv)
 
-      DO stateI = first_state, nstates
+      ! energy_grad and interstate_grad are created for all states (not only from first_state),
+      ! so all of them must be released
+      DO stateI = 1, nstates
          DO ivar = 1, 3
             IF (tidft_env%e_states(stateI)%slater_det(1)%ncols_var(ivar).NE.0) THEN
                CALL dbcsr_release(energy_grad(stateI,ivar))
@@ -2710,25 +2551,15 @@ CONTAINS
             "Sum INTERstate", &
             interstate_nonorthogonality_penalty, &
             interstate_norm
-         WRITE (loss_unit_nr, '(T2,A30,F19.7,A10)') & ! aeph
-            "Sum AUGMENTED", &
-            augmented_nonorthogonality_penalty, &
-            "-"
          WRITE (loss_unit_nr, '(T2,A30,F19.7,A10)') &
             "Sum MULTIPLIER", &
             multiplier_term, &
             "-"
          WRITE (loss_unit_nr, '(T2,A)') REPEAT("-", 79)
-         ! aeph: original loss function total (kept for reference/testing)
-         !WRITE (loss_unit_nr, '(T2,A30,F19.7)') "Loss function", &
-         !   obj_energy + &
-         !   intrastate_nonorthogonality_penalty + &
-         !   interstate_nonorthogonality_penalty
-         WRITE (loss_unit_nr, '(T2,A30,F19.7)') "Loss function", & ! aeph
+         WRITE (loss_unit_nr, '(T2,A30,F19.7)') "Loss function", &
             obj_energy + &
             intrastate_nonorthogonality_penalty + &
             interstate_nonorthogonality_penalty + &
-            augmented_nonorthogonality_penalty + & ! aeph
             multiplier_term
          !WRITE (loss_unit_nr, '(T2,A)') REPEAT("-", 79)
          WRITE (loss_unit_nr, '()')

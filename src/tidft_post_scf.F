@@ -48,6 +48,7 @@ MODULE tidft_post_scf
                                               print_optimizer_options
    USE cp_dbcsr_cholesky,               ONLY: cp_dbcsr_cholesky_decompose,&
                                               cp_dbcsr_cholesky_invert
+   USE cp_dbcsr_singular,               ONLY: cp_dbcsr_adjugate
    USE tidft_types,                     ONLY: tidft_env_type
    USE tidft_optimizer_methods,         ONLY: tidft_variational_optimization
    USE tidft_methods,                   ONLY: stitch_columns, &
@@ -89,7 +90,8 @@ MODULE tidft_post_scf
         dbcsr_iterator_stop, dbcsr_iterator_type, dbcsr_multiply, dbcsr_nblkcols_total, &
         dbcsr_nblkrows_total, dbcsr_p_type, dbcsr_release, dbcsr_reserve_block2d, dbcsr_scale, &
         dbcsr_set, dbcsr_type, dbcsr_type_no_symmetry, dbcsr_type_symmetric, dbcsr_work_create, &
-        dbcsr_print, dbcsr_get_diag, dbcsr_set_diag, dbcsr_transposed, dbcsr_binary_write, dbcsr_init_random
+        dbcsr_print, dbcsr_get_diag, dbcsr_set_diag, dbcsr_transposed, dbcsr_binary_write, dbcsr_init_random, &
+        dbcsr_desymmetrize
    USE qs_tddfpt2_properties,           ONLY: tddfpt_print_nto_analysis
    USE qs_tddfpt2_types,                ONLY: tddfpt_ground_state_mos
    USE tidft_guess_types,               ONLY: orbital_set_type
@@ -102,7 +104,8 @@ MODULE tidft_post_scf
         almo_scf_diag, almo_scf_dm_sign, almo_scf_pcg, almo_scf_skip, almo_scf_trustr, &
         atomic_guess, molecular_guess, optimizer_diis, optimizer_lin_eq_pcg, optimizer_pcg, &
         optimizer_trustr, restart_guess, smear_fermi_dirac, virt_full, virt_number, virt_occ_size, &
-        xalmo_case_block_diag, xalmo_case_fully_deloc, xalmo_case_normal, xalmo_trial_r0_out
+        xalmo_case_block_diag, xalmo_case_fully_deloc, xalmo_case_normal, xalmo_trial_r0_out, &
+        tddfpt_dipole_length, tddfpt_dipole_velocity
    USE input_section_types,             ONLY: section_vals_type
    USE iterate_matrix,                  ONLY: invert_Hotelling,&
                                               determinant,&
@@ -115,13 +118,19 @@ MODULE tidft_post_scf
    USE mscfg_types,                     ONLY: get_matrix_from_submatrices,&
                                               molecular_scf_guess_env_type
    USE particle_types,                  ONLY: particle_type
+   USE pw_env_types,                    ONLY: pw_env_get,&
+                                              pw_env_type
+   USE pw_poisson_types,                ONLY: pw_poisson_type
    USE qs_environment_types,            ONLY: get_qs_env,&
                                               qs_environment_type
    USE qs_initial_guess,                ONLY: calculate_mopac_dm !, calculate_atomic_block_dm
    USE qs_atomic_block,                 ONLY: calculate_atomic_block_dm                                      
    USE qs_kind_types,                   ONLY: qs_kind_type
+   USE qs_ks_types,                     ONLY: qs_ks_env_type
    USE qs_mo_types,                     ONLY: get_mo_set,&
                                               mo_set_p_type
+   USE qs_neighbor_list_types,          ONLY: neighbor_list_set_p_type
+   USE qs_overlap,                      ONLY: build_overlap_matrix
    USE qs_rho_types,                    ONLY: qs_rho_get,&
                                               qs_rho_type
    USE qs_scf_post_scf,                 ONLY: qs_scf_compute_properties
@@ -159,7 +168,13 @@ CONTAINS
       CHARACTER(LEN=*), PARAMETER :: routineN = 'tidft_postprocess'
 
       REAL(kind=dp), DIMENSION(3)                        :: reference_point
-      TYPE(dbcsr_p_type), DIMENSION(:), POINTER          :: dipole_ao_xyz, matrix_s
+      TYPE(dbcsr_p_type), DIMENSION(:), POINTER          :: dipole_ao_xyz, matrix_s, &
+                                                            overlap_as_operator, scrm
+      TYPE(neighbor_list_set_p_type), DIMENSION(:), &
+         POINTER                                         :: sab_orb
+      TYPE(pw_env_type), POINTER                         :: pw_env
+      TYPE(pw_poisson_type), POINTER                     :: poisson_env
+      TYPE(qs_ks_env_type), POINTER                      :: ks_env
       INTEGER                                            :: unit_nr
       CHARACTER(len=2)                                   :: lsd_str
       CHARACTER(len=20)                                  :: mult_str
@@ -168,11 +183,16 @@ CONTAINS
                                                             nstates, idet, &
                                                             indexGS, indexES, &
                                                             nderivs, ndets
+      LOGICAL                                            :: flip_check
       REAL(kind=dp)                                      :: osc_strength, &
-                                                            scaling_factor, &
-                                                            excitationE
-      REAL(kind=dp), ALLOCATABLE, DIMENSION(:, :, :)     :: trans_dipoles_from_GS
+                                                            excitationE, &
+                                                            normalization, &
+                                                            state_overlap
+      REAL(kind=dp), DIMENSION(1)                        :: number_check
+      REAL(kind=dp), ALLOCATABLE, DIMENSION(:, :)        :: trans_dipoles_from_GS
       REAL(kind=dp), ALLOCATABLE, DIMENSION(:, :)        :: excitation_number
+      REAL(kind=dp), ALLOCATABLE, DIMENSION(:)           :: state_norm, elements, &
+                                                            elements_reverse, dipole_GS
       INTEGER, ALLOCATABLE, DIMENSION(:)                 :: index_true, &
                                                             fake_e_per_block
       REAL(kind=dp), ALLOCATABLE, DIMENSION(:)           :: energies, energies_temp
@@ -196,34 +216,67 @@ CONTAINS
       ndets=1
       IF (tidft_env%triplet_correction) ndets = 2
 
-      ! compute components of the dipole operator in the length form
-      !aeph: Final QS overlap filters by EPS_FILTER, rRc_xyz_ao should use original matrices template
+      ! Components of the operator of the transition dipoles in the AO basis
       NULLIFY (dipole_ao_xyz, matrix_s)
       CALL get_qs_env(qs_env, matrix_s=matrix_s)
       CALL dbcsr_allocate_matrix_set(dipole_ao_xyz, nderivs)
 
-      DO ideriv = 1, nderivs
-         CALL dbcsr_init_p(dipole_ao_xyz(ideriv)%matrix)
-         !CALL dbcsr_copy(dipole_ao_xyz(ideriv)%matrix, tidft_env%mat_s)
-         CALL dbcsr_copy(dipole_ao_xyz(ideriv)%matrix, matrix_s(1)%matrix) !was tidft_env%mat_s
-         CALL dbcsr_set(dipole_ao_xyz(ideriv)%matrix, 0.0_dp) ! aeph: otherwise the operator is r + S
-      END DO
+      SELECT CASE (tidft_env%dipole_form)
+      CASE (tddfpt_dipole_length)
 
-      !CALL get_reference_point( &
-      !        rpoint = reference_point, &
-      !        qs_env=qs_env, &
-      !        reference=tidft_env%dipole_reference_type, &
-      !        ref_point=tidft_env%dipole_reference_point)
+         ! the position operator is not defined in a periodic cell
+         NULLIFY (pw_env, poisson_env)
+         CALL get_qs_env(qs_env, pw_env=pw_env)
+         CALL pw_env_get(pw_env, poisson_env=poisson_env)
+         IF (COUNT(poisson_env%parameters%periodic == 1) /= 0) THEN
+            CALL cp_warn(__LOCATION__, &
+                         "Non-periodic Poisson solver (PERIODIC none) is needed "// &
+                         "for oscillator strengths based on the length operator")
+         END IF
 
-      ! Compute the dipole matrix in the AO basis set
-      CALL rRc_xyz_ao( &
-              op=dipole_ao_xyz, &
-              qs_env=qs_env, &
-              !rc=reference_point, &
-              rc=(/0.0_dp, 0.0_dp, 0.0_dp/), &
-              order=1, &
-              minimum_image=.FALSE., &
-              soft=.FALSE.)
+         !aeph: Final QS overlap filters by EPS_FILTER, rRc_xyz_ao should use original matrices template
+         DO ideriv = 1, nderivs
+            CALL dbcsr_init_p(dipole_ao_xyz(ideriv)%matrix)
+            CALL dbcsr_copy(dipole_ao_xyz(ideriv)%matrix, matrix_s(1)%matrix) !was tidft_env%mat_s
+            CALL dbcsr_set(dipole_ao_xyz(ideriv)%matrix, 0.0_dp) ! aeph: otherwise the operator is r + S
+         END DO
+
+         CALL get_reference_point( &
+                 rpoint=reference_point, &
+                 qs_env=qs_env, &
+                 reference=tidft_env%dipole_reference_type, &
+                 ref_point=tidft_env%dipole_reference_point)
+
+         ! Compute the dipole matrix in the AO basis set
+         CALL rRc_xyz_ao( &
+                 op=dipole_ao_xyz, &
+                 qs_env=qs_env, &
+                 rc=reference_point, &
+                 order=1, &
+                 minimum_image=.FALSE., &
+                 soft=.FALSE.)
+
+      CASE (tddfpt_dipole_velocity)
+
+         ! The derivatives of the overlap matrix with respect to the position of the first
+         ! basis function are the matrices of the gradient operator, <mu|d/dr|nu>.
+         ! They are antisymmetric and are expanded into full matrices here
+         NULLIFY (ks_env, sab_orb, scrm)
+         CALL get_qs_env(qs_env, ks_env=ks_env, sab_orb=sab_orb)
+         CALL build_overlap_matrix(ks_env, matrix_s=scrm, nderivative=1, &
+                                   basis_type_a="ORB", basis_type_b="ORB", &
+                                   sab_nl=sab_orb)
+         DO ideriv = 1, nderivs
+            CALL dbcsr_init_p(dipole_ao_xyz(ideriv)%matrix)
+            CALL dbcsr_create(dipole_ao_xyz(ideriv)%matrix, template=scrm(ideriv + 1)%matrix, &
+                              matrix_type=dbcsr_type_no_symmetry)
+            CALL dbcsr_desymmetrize(scrm(ideriv + 1)%matrix, dipole_ao_xyz(ideriv)%matrix)
+         END DO
+         CALL dbcsr_deallocate_matrix_set(scrm)
+
+      CASE DEFAULT
+         CPABORT("Unknown form of the dipole operator")
+      END SELECT
 
       ALLOCATE(index_true(nstates))
       ALLOCATE(energies(nstates))
@@ -239,8 +292,8 @@ CONTAINS
       indexGS = index_true(1)
 
       ! transition dipole moment
-      ALLOCATE (trans_dipoles_from_GS(nstates, nderivs, nspins))
-      trans_dipoles_from_GS(:, :, :) = 0.0_dp
+      ALLOCATE (trans_dipoles_from_GS(nstates, nderivs))
+      trans_dipoles_from_GS(:, :) = 0.0_dp
 
       ! excitation numbers
       ALLOCATE (excitation_number(nstates, 2)) ! second dim is spin
@@ -248,77 +301,141 @@ CONTAINS
 
       idet = 1
       IF (tidft_env%triplet_correction) THEN
-         CPWARN("Lowest-energy open-shell singlet determinant is used as the ground state.")
+         CPWARN("The lowest-energy open-shell singlet is used as the ground state.")
       ENDIF
 
-      ! RZK-WARNING: If interstate_component is FALSE then ADJ will not be available
-      DO ideriv = 1, nderivs
-         DO ispin = 1, nspins
+      ! Transition dipoles between the ground state I and the excited states J. The states are
+      ! orthogonal only within the tolerance of the constraint, so the ground-state component
+      ! is projected out of each excited state, |J'> = (|J> - s|I>)/SQRT(1 - s^2), s = <I|J>:
+      !    <I|D|J'> = (<I|D|J> - s <I|D|I>)/SQRT(1 - s^2)
+      ! Without the projection the result contains s times the dipole moment of the ground
+      ! state and depends on the reference point of the operator.
+      ! Closed-shell determinants (nspins = 1) that are orthogonal to each other differ in
+      ! two spin orbitals at least: their transition dipoles are zero and are not computed.
+      IF (nspins .NE. 1 .OR. debug_mode) THEN
 
-            ! Check if there are electrons of this spin
-            IF (tidft_env%e_states(indexGS)%slater_det(idet)%nelectrons_ab(ispin) .GT. 0) THEN
+         ALLOCATE (state_norm(nstates), elements(nderivs), elements_reverse(nderivs), dipole_GS(nderivs))
 
-               ! tempNO1 = D.T_GS
-               CALL dbcsr_create(tempNO1, &
-                       template=tidft_env%e_states(indexGS)%slater_det(idet)%mat_t(ispin))
-               CALL dbcsr_multiply("N", "N", 1.0_dp, &
-                       dipole_ao_xyz(ideriv)%matrix, &
-                       tidft_env%e_states(indexGS)%slater_det(idet)%mat_t(ispin), &
-                       0.0_dp, tempNO1, &
-                       filter_eps=tidft_env%eps_filter)
+         ! norms of the states and the dipole moment of the ground state
+         DO istate = 1, nstates
+            indexES = index_true(istate)
+            CALL state_pair_elements(tidft_env, indexES, indexES, dipole_ao_xyz, &
+                                     state_norm(indexES), elements)
+            IF (istate .EQ. 1) dipole_GS(:) = elements(:)/state_norm(indexGS)
+            IF (debug_mode .AND. unit_nr > 0) THEN
+               ! the optimizer keeps the determinants of the last evaluation of each state
+               WRITE (unit_nr, '(1X,A,I5,A,2ES22.14E3)') "TIDFT-DEBUG| state", indexES, &
+                  " norm, norm kept by the optimizer", state_norm(indexES), &
+                  tidft_env%mat_phi_spin(indexES, indexES, 1)* &
+                  tidft_env%mat_phi_spin(indexES, indexES, nspins)
+            ENDIF
+         ENDDO
 
-               DO istate = 2, nstates
+         ! debug: the terms with the alpha and beta orbitals of the ket exchanged can be
+         ! checked on single determinants with N(alpha) = N(beta)
+         flip_check = debug_mode .AND. nspins .EQ. 2 .AND. .NOT. tidft_env%triplet_correction
+         IF (flip_check) THEN
+            flip_check = tidft_env%e_states(indexGS)%slater_det(1)%nelectrons_ab(1) .EQ. &
+                         tidft_env%e_states(indexGS)%slater_det(1)%nelectrons_ab(2)
+         ENDIF
 
-                  indexES = index_true(istate)
+         DO istate = 2, nstates
 
-                  CALL dbcsr_create(tempNO2, &
-                       template=tidft_env%e_states(indexES)%slater_det(idet)%mat_t(ispin))
+            indexES = index_true(istate)
 
-                  ! take the normalization into account
-                  scaling_factor = 1.0_dp / SQRT( tidft_env%mat_phi_spin(indexGS,indexGS,ispin) * &
-                     tidft_env%mat_phi_spin(indexES,indexES,ispin) )
+            CALL state_pair_elements(tidft_env, indexGS, indexES, dipole_ao_xyz, &
+                                     state_overlap, elements)
+            normalization = SQRT(state_norm(indexGS)*state_norm(indexES))
+            state_overlap = state_overlap/normalization
+            IF (ABS(state_overlap) .GE. 1.0_dp) THEN
+               CPABORT("An excited state coincides with the ground state")
+            ENDIF
 
-                  ! tempNO2 = tempNO1.adj(sigma_GS,ES)
-                  ! RZK-WARNING: Or perhaps tempNO2 = tempNO1.adj(sigma_JI)
-                  IF (indexGS .LE. indexES) THEN
-                     CALL dbcsr_multiply("N", "N", scaling_factor, &
-                             tempNO1, &
-                             tidft_env%mat_adj_sigma(indexGS, indexES, idet, ispin), &
-                             0.0_dp, tempNO2, &
-                             filter_eps=tidft_env%eps_filter)
-                  ELSE
-                     ! Note the transpose
-                     CALL dbcsr_multiply("N", "T", scaling_factor, &
-                             tempNO1, &
-                             tidft_env%mat_adj_sigma(indexES, indexGS, idet, ispin), &
-                             0.0_dp, tempNO2, &
-                             filter_eps=tidft_env%eps_filter)
+            trans_dipoles_from_GS(indexES, :) = &
+               (elements(:)/normalization - state_overlap*dipole_GS(:))/ &
+               SQRT(1.0_dp - state_overlap**2)
+
+            IF (debug_mode) THEN
+               ! the element of a symmetric (antisymmetric) operator does not change
+               ! (changes its sign) when the two states are exchanged
+               CALL state_pair_elements(tidft_env, indexES, indexGS, dipole_ao_xyz, &
+                                        number_check(1), elements_reverse)
+               IF (unit_nr > 0) THEN
+                  WRITE (unit_nr, '(1X,A,I5,A,ES17.9E3)') "TIDFT-DEBUG| state", indexES, &
+                     " overlap with the ground state", state_overlap
+                  WRITE (unit_nr, '(1X,A,3ES17.9E3)') "TIDFT-DEBUG|   element           ", &
+                     elements(:)/normalization
+                  WRITE (unit_nr, '(1X,A,3ES17.9E3)') "TIDFT-DEBUG|   element, reversed ", &
+                     elements_reverse(:)/normalization
+                  WRITE (unit_nr, '(1X,A,3ES17.9E3)') "TIDFT-DEBUG|   element, projected", &
+                     trans_dipoles_from_GS(indexES, :)
+               ENDIF
+               ! if the bra is a closed-shell determinant the element does not change when
+               ! the alpha and beta orbitals of the ket are exchanged
+               IF (flip_check) THEN
+                  CALL slater_pair_elements(tidft_env, indexGS, indexES, .TRUE., dipole_ao_xyz, &
+                                            number_check(1), elements_reverse)
+                  IF (unit_nr > 0) THEN
+                     WRITE (unit_nr, '(1X,A,3ES17.9E3)') "TIDFT-DEBUG|   element, flipped  ", &
+                        elements_reverse(:)/normalization
                   ENDIF
+               ENDIF
+            ENDIF
 
-                  ! trans_dipoles_from_GS(ES,ideriv,ispin) = Trace [tempNO2 . T_ES^t]
-                  CALL dbcsr_dot( &
-                          tempNO2, &
-                          tidft_env%e_states(indexES)%slater_det(idet)%mat_t(ispin), &
-                          trans_dipoles_from_GS(indexES, ideriv, ispin))
-                  CALL dbcsr_release(tempNO2)
-
-               ENDDO ! excited states
-
-               CALL dbcsr_release(tempNO1)
-
-            ENDIF ! non-zero electrons
+            ! <I|r|J> = <I|grad|J>/(E_J - E_I) because [r,H] = grad
+            IF (tidft_env%dipole_form .EQ. tddfpt_dipole_velocity) THEN
+               trans_dipoles_from_GS(indexES, :) = trans_dipoles_from_GS(indexES, :)/ &
+                                                   (energies(indexES) - energies(indexGS))
+            ENDIF
 
          ENDDO
-      ENDDO
 
-      ! RZK-WARNING: RZK disagrees that spins must be squared before their addition
-      IF (nspins == 1) THEN
-         !trans_dipoles_from_GS(:, :, 1) = SQRT(2.0_dp) * trans_dipoles_from_GS(:, :, 1)
-         trans_dipoles_from_GS(:, :, 1) = 2.0_dp * trans_dipoles_from_GS(:, :, 1)
-      ELSE
-         !trans_dipoles_from_GS(:, :, 1) = SQRT(trans_dipoles_from_GS(:, :, 1)**2 + trans_dipoles_from_GS(:, :, 2)**2)
-         trans_dipoles_from_GS(:, :, 1) = trans_dipoles_from_GS(:, :, 1) + trans_dipoles_from_GS(:, :, 2)
-      END IF
+         IF (debug_mode) THEN
+            IF (unit_nr > 0) THEN
+               WRITE (unit_nr, '(1X,A,3ES17.9E3)') "TIDFT-DEBUG| ground-state element    ", dipole_GS(:)
+            ENDIF
+            ! With the AO overlap matrix in place of the operator the element is
+            ! the number of electrons times the overlap of the states
+            NULLIFY (overlap_as_operator)
+            CALL dbcsr_allocate_matrix_set(overlap_as_operator, 1)
+            CALL dbcsr_init_p(overlap_as_operator(1)%matrix)
+            CALL dbcsr_copy(overlap_as_operator(1)%matrix, tidft_env%mat_s)
+            DO istate = 1, nstates
+               indexES = index_true(istate)
+               CALL state_pair_elements(tidft_env, indexGS, indexES, overlap_as_operator, &
+                                        state_overlap, number_check)
+               IF (unit_nr > 0) THEN
+                  WRITE (unit_nr, '(1X,A,I5,A,2ES22.14E3)') "TIDFT-DEBUG| state", indexES, &
+                     " element of S, electrons*overlap", &
+                     number_check(1), tidft_env%nelectrons*state_overlap
+               ENDIF
+               IF (flip_check) THEN
+                  CALL slater_pair_elements(tidft_env, indexGS, indexES, .TRUE., overlap_as_operator, &
+                                            state_overlap, number_check)
+                  IF (unit_nr > 0) THEN
+                     WRITE (unit_nr, '(1X,A,I5,A,2ES22.14E3)') "TIDFT-DEBUG| state", indexES, &
+                        " the same with the ket flipped  ", &
+                        number_check(1), tidft_env%nelectrons*state_overlap
+                  ENDIF
+               ENDIF
+            ENDDO
+            CALL dbcsr_deallocate_matrix_set(overlap_as_operator)
+         ENDIF
+
+         IF (nspins .EQ. 1) THEN
+            IF (unit_nr > 0) THEN
+               DO istate = 2, nstates
+                  indexES = index_true(istate)
+                  WRITE (unit_nr, '(1X,A,I5,3ES17.9E3)') "TIDFT-DEBUG| closed shell, computed", &
+                     indexES, trans_dipoles_from_GS(indexES, :)
+               ENDDO
+            ENDIF
+            trans_dipoles_from_GS(:, :) = 0.0_dp
+         ENDIF
+
+         DEALLOCATE (state_norm, elements, elements_reverse, dipole_GS)
+
+      ENDIF
 
       ! Compute the number of excited electrons
       DO ispin = 1, nspins
@@ -406,7 +523,23 @@ CONTAINS
 
          WRITE (unit_nr, '()')
          WRITE (unit_nr, '(T2,A)') REPEAT("=", 79)
-         WRITE (unit_nr, '(1X,A,A,A)') lsd_str, "-TIDFT states of multiplicity ", TRIM(mult_str)
+         IF (nspins .EQ. 1) THEN
+            WRITE (unit_nr, '(1X,A,A)') TRIM(lsd_str), &
+               "-TIDFT states of multiplicity 1: closed-shell Slater determinants"
+         ELSE IF (tidft_env%triplet_correction) THEN
+            WRITE (unit_nr, '(1X,A,A)') TRIM(lsd_str), &
+               "-TIDFT states of multiplicity 1: two Slater determinants per state"
+         ELSE
+            ! one determinant is not a spin eigenstate in general, so no multiplicity is printed
+            CALL integer_to_string(tidft_env%desired_multip - 1, mult_str)
+            WRITE (unit_nr, '(1X,A,A,A)') TRIM(lsd_str), &
+               "-TIDFT states: single Slater determinants, N(alpha) - N(beta) = ", TRIM(mult_str)
+         ENDIF
+         IF (tidft_env%dipole_form .EQ. tddfpt_dipole_velocity) THEN
+            WRITE (unit_nr, '(1X,A)') "Transition dipoles calculated using velocity formulation"
+         ELSE
+            WRITE (unit_nr, '(1X,A)') "Transition dipoles calculated using length formulation"
+         ENDIF
          WRITE (unit_nr, '(T2,A)') REPEAT("=", 79)
 
          WRITE (unit_nr, '(1X,6X,A5,A5,A20,A7,A27,A9)') &
@@ -449,7 +582,7 @@ CONTAINS
          tidft_env%e_states(indexES)%excitation_energy = excitationE
 
          osc_strength = 2.0_dp/3.0_dp * excitationE * &
-            accurate_dot_product(trans_dipoles_from_GS(indexES, :, 1), trans_dipoles_from_GS(indexES, :, 1))
+            accurate_dot_product(trans_dipoles_from_GS(indexES, :), trans_dipoles_from_GS(indexES, :))
          tidft_env%e_states(indexES)%osc_strength = osc_strength
 
          IF (unit_nr > 0) THEN
@@ -460,7 +593,7 @@ CONTAINS
                indexES, &
                tidft_env%e_states(indexES)%state_energy, &
                excitationE*evolt, &
-               trans_dipoles_from_GS(indexES, 1:nderivs, 1), &
+               trans_dipoles_from_GS(indexES, 1:nderivs), &
                osc_strength
 
          END IF
@@ -469,6 +602,19 @@ CONTAINS
 
       IF (unit_nr > 0) THEN
          WRITE (unit_nr, '(T2,A)') REPEAT("=", 79)
+         IF (nspins .EQ. 1) THEN
+            WRITE (unit_nr, '(T2,A)') &
+               "The transition dipoles are zero: closed-shell determinants that are orthogonal"
+            WRITE (unit_nr, '(T2,A)') &
+               "to the ground state differ from it in two spin orbitals at least."
+         ELSE IF (tidft_env%desired_multip .EQ. 1 .AND. .NOT. tidft_env%triplet_correction) THEN
+            WRITE (unit_nr, '(T2,A)') &
+               "A determinant with unpaired electrons and N(alpha) = N(beta) is not a singlet:"
+            WRITE (unit_nr, '(T2,A)') &
+               "it mixes singlet and triplet. For a singly excited determinant the oscillator"
+            WRITE (unit_nr, '(T2,A)') &
+               "strength of the singlet is about twice the printed value."
+         ENDIF
       ENDIF
 
       ! Second table
@@ -606,6 +752,169 @@ CONTAINS
       CALL timestop(handle)
 
    END SUBROUTINE tidft_postprocess
+
+! **************************************************************************************************
+!> \brief Overlap and matrix elements of spin-free one-electron operators between two states.
+!>        A state is one Slater determinant D or, for spin-pure open-shell singlets, the
+!>        combination D + Dbar, where Dbar is D with its alpha and beta orbitals exchanged
+!>        (D - Dbar is the triplet). Exchanging the spin labels of both determinants does
+!>        not change an element, so that
+!>           <D_I + Dbar_I|O|D_J + Dbar_J> = 2 ( <D_I|O|D_J> + <D_I|O|Dbar_J> )
+!>        The factor of two is left out here for all pairs of states. It cancels when the
+!>        elements are divided by the norms of the states obtained from this routine.
+!> \param tidft_env ...
+!> \param state_bra index of the bra state
+!> \param state_ket index of the ket state
+!> \param operators matrices of the operators in the AO basis
+!> \param overlap overlap of the two states, not normalized
+!> \param elements element of each operator, not normalized
+!> \par History
+!>       2026.12 created
+! **************************************************************************************************
+   SUBROUTINE state_pair_elements(tidft_env, state_bra, state_ket, operators, overlap, elements)
+
+      TYPE(tidft_env_type), INTENT(IN)                   :: tidft_env
+      INTEGER, INTENT(IN)                                :: state_bra, state_ket
+      TYPE(dbcsr_p_type), DIMENSION(:), INTENT(IN)       :: operators
+      REAL(kind=dp), INTENT(OUT)                         :: overlap
+      REAL(kind=dp), DIMENSION(:), INTENT(OUT)           :: elements
+
+      REAL(kind=dp)                                      :: overlap_flip
+      REAL(kind=dp), ALLOCATABLE, DIMENSION(:)           :: elements_flip
+
+      CALL slater_pair_elements(tidft_env, state_bra, state_ket, .FALSE., operators, &
+                                overlap, elements)
+
+      IF (tidft_env%triplet_correction) THEN
+         ALLOCATE (elements_flip(SIZE(elements)))
+         CALL slater_pair_elements(tidft_env, state_bra, state_ket, .TRUE., operators, &
+                                   overlap_flip, elements_flip)
+         overlap = overlap + overlap_flip
+         elements(:) = elements(:) + elements_flip(:)
+         DEALLOCATE (elements_flip)
+      ENDIF
+
+   END SUBROUTINE state_pair_elements
+
+! **************************************************************************************************
+!> \brief Overlap and matrix elements of spin-free one-electron operators between the first
+!>        Slater determinants of two states. The orbitals of the two determinants are not
+!>        orthogonal to each other, so the elements are obtained from the overlap matrices
+!>        of the orbitals, sigma = T_bra^T.S.T_ket, of the two spin channels:
+!>           <bra|ket>   = det(sigma_alpha) * det(sigma_beta)
+!>           <bra|O|ket> = c_alpha * det(sigma_beta) + c_beta * det(sigma_alpha)
+!>           c_spin      = Trace[ T_bra^T.O.T_ket.adj(sigma_spin) ]
+!>        The adjugate is used because sigma is singular when the determinants are orthogonal.
+!> \param tidft_env ...
+!> \param state_bra index of the bra state
+!> \param state_ket index of the ket state
+!> \param flip_ket exchange the alpha and beta orbitals of the ket determinant
+!> \param operators matrices of the operators in the AO basis
+!> \param overlap overlap of the two determinants, not normalized
+!> \param elements element of each operator, not normalized
+!> \par History
+!>       2026.12 created
+! **************************************************************************************************
+   SUBROUTINE slater_pair_elements(tidft_env, state_bra, state_ket, flip_ket, operators, &
+                                   overlap, elements)
+
+      TYPE(tidft_env_type), INTENT(IN)                   :: tidft_env
+      INTEGER, INTENT(IN)                                :: state_bra, state_ket
+      LOGICAL, INTENT(IN)                                :: flip_ket
+      TYPE(dbcsr_p_type), DIMENSION(:), INTENT(IN)       :: operators
+      REAL(kind=dp), INTENT(OUT)                         :: overlap
+      REAL(kind=dp), DIMENSION(:), INTENT(OUT)           :: elements
+
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'slater_pair_elements'
+
+      INTEGER                                            :: handle, ichannel, iop, ispin_bra, &
+                                                            ispin_ket, nmos, nops
+      REAL(kind=dp), DIMENSION(2)                        :: det_sigma
+      REAL(kind=dp), ALLOCATABLE, DIMENSION(:, :)        :: contraction
+      TYPE(dbcsr_type)                                   :: op_t_adj, sigma, t_adj
+
+      CALL timeset(routineN, handle)
+
+      nops = SIZE(operators)
+      CPASSERT(SIZE(elements) .EQ. nops)
+      ALLOCATE (contraction(nops, 2))
+      contraction(:, :) = 0.0_dp
+      ! the determinant of an empty matrix, for a spin channel without electrons
+      det_sigma(:) = 1.0_dp
+
+      DO ichannel = 1, 2
+
+         ispin_bra = ichannel
+         ispin_ket = ichannel
+         IF (flip_ket) ispin_ket = 3 - ichannel
+
+         nmos = tidft_env%e_states(state_bra)%slater_det(1)%nelectrons_ab(ispin_bra)
+         IF (nmos .NE. tidft_env%e_states(state_ket)%slater_det(1)%nelectrons_ab(ispin_ket)) THEN
+            CPABORT("The two determinants have different numbers of electrons in a spin channel")
+         ENDIF
+         IF (nmos .EQ. 0) CYCLE
+
+         ! closed-shell determinants keep one set of orbitals for both spin channels
+         ispin_bra = MIN(ispin_bra, tidft_env%nspins)
+         ispin_ket = MIN(ispin_ket, tidft_env%nspins)
+
+         ASSOCIATE (t_bra => tidft_env%e_states(state_bra)%slater_det(1)%mat_t(ispin_bra), &
+                    t_ket => tidft_env%e_states(state_ket)%slater_det(1)%mat_t(ispin_ket))
+
+            CALL matrix_layout( &
+                    matrix_ao_template=tidft_env%mat_s, &
+                    matrix_new=sigma, &
+                    name_new='m_sig_pair', &
+                    orbital_type_new=(/almo_mat_dim_occ, almo_mat_dim_occ/), &
+                    suggested_mo_blk_size=tidft_env%suggested_mo_block_size, &
+                    symmetry_new=dbcsr_type_no_symmetry, &
+                    nmos=(/nmos, nmos/))
+
+            CALL get_overlap(bra=t_bra, ket=t_ket, &
+                             overlap=sigma, &
+                             metric=tidft_env%mat_s, &
+                             retain_overlap_sparsity=.FALSE., &
+                             eps_filter=tidft_env%eps_filter)
+
+            ! sigma is replaced with its adjugate
+            CALL cp_dbcsr_adjugate(matrix=sigma, &
+                                   det=det_sigma(ichannel), &
+                                   para_env=tidft_env%para_env, &
+                                   blacs_env=tidft_env%blacs_env)
+
+            ! t_adj = T_ket.adj(sigma)
+            CALL dbcsr_create(t_adj, template=t_bra)
+            CALL dbcsr_multiply("N", "N", 1.0_dp, &
+                                t_ket, sigma, &
+                                0.0_dp, t_adj, &
+                                filter_eps=tidft_env%eps_filter)
+
+            ! c = Trace[ T_bra^T.(O.t_adj) ]
+            CALL dbcsr_create(op_t_adj, template=t_bra)
+            DO iop = 1, nops
+               CALL dbcsr_multiply("N", "N", 1.0_dp, &
+                                   operators(iop)%matrix, t_adj, &
+                                   0.0_dp, op_t_adj, &
+                                   filter_eps=tidft_env%eps_filter)
+               CALL dbcsr_dot(t_bra, op_t_adj, contraction(iop, ichannel))
+            ENDDO
+
+            CALL dbcsr_release(op_t_adj)
+            CALL dbcsr_release(t_adj)
+            CALL dbcsr_release(sigma)
+
+         END ASSOCIATE
+
+      ENDDO
+
+      overlap = det_sigma(1)*det_sigma(2)
+      elements(:) = contraction(:, 1)*det_sigma(2) + contraction(:, 2)*det_sigma(1)
+
+      DEALLOCATE (contraction)
+
+      CALL timestop(handle)
+
+   END SUBROUTINE slater_pair_elements
 
 ! *****************************************************************************
 !> \brief NTO analysis
