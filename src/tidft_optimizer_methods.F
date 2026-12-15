@@ -792,11 +792,12 @@ CONTAINS
       LOGICAL                                            :: converged, just_started, line_search, &
                                                             outer_prepare_to_exit, &
                                                             prepare_to_exit, reset_conjugator, &
-                                                            bracketed, give_up, stalled
+                                                            bracketed, give_up, stalled, floor_hit
       REAL(KIND=dp) :: beta, e0, e1, g0, g1, &
          grad_norm, energy_function, next_step_size_guess, &
          obj_function_ispin, objf_diff, objf_new, objf_old, penalty_func_new, step_size, t1, t2, &
-         d1, d2, e_hi, e_lo, g_hi, g_lo, g_prev, t_hi, t_lo, t_new, t_prev
+         d1, d2, e_hi, e_lo, g_hi, g_lo, g_prev, t_hi, t_lo, t_new, t_prev, &
+         t_acc, t_first, g_first, k_curv, d_avail
       ! aeph: strong-Wolfe line search: sufficient decrease c1, energy noise eps_e (Ha),
       ! aeph: trials per direction before going back to the best point
       REAL(KIND=dp), PARAMETER                           :: c1 = 1.0E-4_dp, eps_e = 1.0E-10_dp
@@ -832,6 +833,7 @@ CONTAINS
       energy_function = 0.0_dp
       stalled = .FALSE.
       e0 = 0.0_dp; e_lo = 0.0_dp; g0 = 0.0_dp ! aeph: read by the exit test
+      e_hi = 0.0_dp; t_first = 1.0_dp; g_first = 0.0_dp
 
       DO
 
@@ -851,6 +853,8 @@ CONTAINS
          next_step_size_guess = 0.0_dp
          beta = 0.0_dp
          give_up = .FALSE.
+         t_acc = optimizer%lin_search_step_size_guess ! aeph: seed = last accepted step
+         floor_hit = .FALSE.
 
          IF (unit_nr > 0) THEN
 
@@ -924,10 +928,12 @@ CONTAINS
                     tidft_env%e_states(1)%slater_det(1)%ncols_var, &
                     metric_inv = tidft_env%mat_s_inv)
 
-            converged = (grad_norm .LE. optimizer%eps_error)
-            IF (converged .OR. (iteration .GE. max_iter)) THEN
-               ! aeph: never stop on a trial point above the start of its line search
-               IF (iteration .EQ. 0 .OR. objf_new .LE. e0 + eps_e) prepare_to_exit = .TRUE.
+            ! aeph: floor_hit = gated noise-floor return to theta(t_lo); MAX_ITER counts directions
+            converged = (grad_norm .LE. optimizer%eps_error) .OR. floor_hit
+            IF (converged .OR. (cg_iteration .GE. max_iter)) THEN
+               ! aeph: never stop above the best point of the current line search
+               IF (iteration .EQ. 0 .OR. objf_new .LE. e_lo + eps_e .OR. &
+                   (converged .AND. objf_new .LE. e0 + eps_e)) prepare_to_exit = .TRUE.
             ENDIF
 
             ! it is not time to exit just yet
@@ -942,6 +948,7 @@ CONTAINS
                      ! the last line search went back to its best point: new direction from here
                      give_up = .FALSE.
                      reset_conjugator = .TRUE.
+                     t_acc = optimizer%lin_search_step_size_guess
                      line_search = .FALSE.
                      line_search_iteration = 0
 
@@ -959,6 +966,8 @@ CONTAINS
 
                      line_search = .TRUE.
                      line_search_iteration = line_search_iteration + 1
+                     IF (line_search_iteration .EQ. 1) t_first = next_step_size_guess
+                     IF (line_search_iteration .EQ. 1) g_first = g1
                      ! aeph: Armijo point whose slope points back to t_lo is the upper end even when
                      ! E(t) < e_lo (EPS_FILTER steps in E can exceed eps_e) from ls_update
                      IF (.NOT. (e1 .LE. e0 + c1*next_step_size_guess*g0 + eps_e) .OR. &
@@ -973,6 +982,7 @@ CONTAINS
                         ! strong Wolfe: accept t
                         line_search = .FALSE.
                         line_search_iteration = 0
+                        t_acc = next_step_size_guess
                      ELSE
                         ! aeph: sufficient decrease and still downhill (g1 < 0, t > t_lo): t becomes the lower end
                         t_prev = t_lo
@@ -982,6 +992,8 @@ CONTAINS
                         g_lo = g1
                      ENDIF
                      give_up = line_search .AND. (line_search_iteration .GE. max_ls_iter)
+                     IF (line_search .AND. bracketed .AND. t_lo .GT. 0.0_dp .AND. &
+                         g_hi .LT. -optimizer%lin_search_eps_error*ABS(g0)) give_up = .TRUE. ! aeph: energy step, not a minimum
 
                      IF (unit_nr > 0) THEN
                         WRITE (unit_nr, '(T2,A9,I6,ES13.5,ES16.8,2ES13.5,2L3)') "LS-WOLFE:", &
@@ -1103,7 +1115,7 @@ CONTAINS
                              dot_product = g0, &
                              ncols_var = tidft_env%e_states(1)%slater_det(1)%ncols_var)
                   ENDIF
-                  step_size = optimizer%lin_search_step_size_guess
+                  step_size = t_acc
                   IF (g0 .GE. 0.0_dp) THEN
                      ! the preconditioned gradient itself is not downhill: stop
                      IF (unit_nr > 0) WRITE (unit_nr, '(T2,A)') "Line search stalled: -P^-1.g is not downhill"
@@ -1125,11 +1137,26 @@ CONTAINS
                   IF (give_up) THEN
                      ! no strong-Wolfe point in max_ls_iter trials: go back to the best point
                      t_new = t_lo
-                     IF (t_lo .EQ. 0.0_dp .AND. beta .EQ. 0.0_dp) THEN
-                        ! not even the preconditioned gradient direction lowers the energy: stop
-                        IF (unit_nr > 0) WRITE (unit_nr, '(T2,A)') "Line search stalled: no decrease along -P^-1.g"
-                        stalled = .TRUE.
-                        prepare_to_exit = .TRUE.
+                     IF (.NOT. (-t_lo*g0 .GT. eps_e) .AND. beta .EQ. 0.0_dp) THEN
+                        ! aeph: largest decrease the slopes allow (first trial) against the energy jump of the bracket
+                        k_curv = (g_first - g0)/t_first
+                        d_avail = -g0*t_first
+                        IF (k_curv .GT. 0.0_dp) d_avail = g0*g0/(2.0_dp*k_curv)
+                        IF (ABS(e_hi - e_lo) .LT. HUGE(1.0_dp) .AND. &
+                            d_avail .LE. 10.0_dp*MAX(eps_e, ABS(e_hi - e_lo)) .AND. &
+                            grad_norm .LE. 10.0_dp*optimizer%eps_error) THEN
+                           ! aeph: theta returns to t_lo; the next evaluation there ends the state
+                           floor_hit = .TRUE.
+                           IF (unit_nr > 0) WRITE (unit_nr, '(T2,A,3ES11.3)') &
+                              "Line search at noise floor (available dE, E jump, |g|):", d_avail, e_hi - e_lo, grad_norm
+                           CPWARN("TIDFT state ended at the energy noise floor (EPS_FILTER steps)")
+                        ELSE
+                           IF (unit_nr > 0) WRITE (unit_nr, '(T2,A,3ES11.3)') &
+                              "Line search stalled: no decrease along -P^-1.g (available dE, E jump, |g|):", &
+                              d_avail, e_hi - e_lo, grad_norm
+                           stalled = .TRUE.
+                           prepare_to_exit = .TRUE.
+                        ENDIF
                      ENDIF
                   ELSE IF (bracketed) THEN
                      ! cubic interpolation from energies and slopes at both ends, bisection otherwise
@@ -1147,9 +1174,9 @@ CONTAINS
                         ENDIF
                      ENDIF
                   ELSE
-                     ! not bracketed yet: secant of the slope, at most 4x per trial
+                     ! not bracketed yet: secant of the slope, at most 10x per trial; 4x if the slope does not rise
                      t_new = 4.0_dp*t_lo
-                     IF (g_lo .GT. g_prev) t_new = MIN(t_new, t_lo - g_lo*(t_lo - t_prev)/(g_lo - g_prev))
+                     IF (g_lo .GT. g_prev) t_new = MIN(10.0_dp*t_lo, t_lo - g_lo*(t_lo - t_prev)/(g_lo - g_prev))
                   ENDIF
                   step_size = t_new - next_step_size_guess
                   next_step_size_guess = t_new
@@ -2082,7 +2109,7 @@ CONTAINS
                                 blacs_env=tidft_env%blacs_env, &
                                 upper_to_full=.TRUE.)
                         CALL dbcsr_filter(tidft_env%mat_sigma_inv(stateI,idet,ispin), &
-                                tidft_env%eps_filter)
+                                0.0_dp) ! aeph B2: no absolute filter before the lambda scale
                      ENDIF
 
                      ! T.siginv
@@ -2090,14 +2117,14 @@ CONTAINS
                              tidft_env%e_states(stateI)%slater_det(idet)%mat_t(ispin), &
                              tidft_env%mat_sigma_inv(stateI,idet,ispin), &
                              0.0_dp, tempNO1, &
-                             filter_eps=tidft_env%eps_filter)
+                             filter_eps=0.0_dp) ! aeph B2
 
                      ! S.Tsiginv
                      CALL dbcsr_multiply("N", "N", 1.0_dp, &
                              tidft_env%mat_s, &
                              tempNO1, &
                              0.0_dp, STsiginv, &
-                             filter_eps=tidft_env%eps_filter)
+                             filter_eps=0.0_dp) ! aeph B2
 
                   ENDIF
 
@@ -2386,7 +2413,7 @@ CONTAINS
                                             tidft_env%mat_s, &
                                             tidft_env%e_states(stateJ)%slater_det(idet)%mat_t(ispin), &
                                             0.0_dp, tempNO2, &
-                                            filter_eps=tidft_env%eps_filter)
+                                            filter_eps=0.0_dp) ! aeph B2
                                  ELSE
                                     CALL dbcsr_copy(tempNO2,ST)
                                  ENDIF
@@ -2437,7 +2464,7 @@ CONTAINS
                                          tempNO2, &
                                          tempOO2, &
                                          1.0_dp, mat_g_inter(stateI, ispin), &
-                                         filter_eps=tidft_env%eps_filter)
+                                         filter_eps=0.0_dp) ! aeph B2
                                  CALL dbcsr_release(tempNO2)
                               ENDIF ! only triplet determinant is used in the penalty
                               CALL dbcsr_release(tempOO2)
