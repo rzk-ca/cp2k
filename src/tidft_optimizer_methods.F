@@ -797,12 +797,14 @@ CONTAINS
          grad_norm, energy_function, next_step_size_guess, &
          obj_function_ispin, objf_diff, objf_new, objf_old, penalty_func_new, step_size, t1, t2, &
          d1, d2, e_hi, e_lo, g_hi, g_lo, g_prev, t_hi, t_lo, t_new, t_prev, &
-         t_acc, t_first, g_first, k_curv, d_avail, bracket_width, e_jump
-      ! aeph: strong-Wolfe line search: sufficient decrease c1, energy noise eps_e (Ha),
+         t_acc, t_first, g_first, k_curv, d_avail, bracket_width, e_jump, eps_e
+      ! aeph: strong-Wolfe line search: sufficient decrease c1,
       ! aeph: trials per direction before going back to the best point
       ! c1 = 1.0E-4 is the value recommended for the sufficient-decrease (Armijo) condition by
       ! J. Nocedal and S. J. Wright, Numerical Optimization, 2nd ed. (Springer, 2006), Section 3.1
-      REAL(KIND=dp), PARAMETER                           :: c1 = 1.0E-4_dp, eps_e = 1.0E-10_dp
+      ! eps_e (Ha) is the noise of the loss function allowed in the energy tests of the line search.
+      ! It is set at the start of every search direction by tidft_loss_function_noise
+      REAL(KIND=dp), PARAMETER                           :: c1 = 1.0E-4_dp
       INTEGER, PARAMETER                                 :: max_ls_iter = 20
       REAL(KIND=dp), DIMENSION(100)                      :: loss_components
       TYPE(cp_logger_type), POINTER                      :: logger 
@@ -835,6 +837,7 @@ CONTAINS
       energy_function = 0.0_dp
       stalled = .FALSE.
       e0 = 0.0_dp; e_lo = 0.0_dp; g0 = 0.0_dp ! aeph: read by the exit test
+      eps_e = 0.0_dp ! read by the exit test, set at the start of every search direction
       e_hi = 0.0_dp; t_first = 1.0_dp; g_first = 0.0_dp
 
       DO
@@ -1001,8 +1004,8 @@ CONTAINS
                          g_hi .LT. -optimizer%lin_search_eps_error*ABS(g0)) give_up = .TRUE. ! aeph: energy step, not a minimum
 
                      IF (unit_nr > 0) THEN
-                        WRITE (unit_nr, '(T2,A9,I6,ES13.5,ES16.8,2ES13.5,2L3)') "LS-WOLFE:", &
-                           iteration, next_step_size_guess, e1 - e0, g0, g1, line_search, give_up
+                        WRITE (unit_nr, '(T2,A9,I6,ES13.5,ES16.8,2ES13.5,2L3,ES10.2)') "LS-WOLFE:", &
+                           iteration, next_step_size_guess, e1 - e0, g0, g1, line_search, give_up, eps_e
                      ENDIF
 
                   ENDIF
@@ -1096,6 +1099,8 @@ CONTAINS
                   ! we have only E and grad from the current step
                   ! it is not enough to compute step_size - just guess it
                   e0 = objf_new
+                  ! noise of the loss function at the starting point of this direction
+                  eps_e = tidft_loss_function_noise(tidft_env, objf_new)
                   g0 = 0.0_dp
                   CALL tidft_optimizer_mainvar_dot( &
                           mat_left = optimizer_storage%grad, &
@@ -1286,6 +1291,46 @@ CONTAINS
 !> \par History
 !>       2022.05 created as a separate subroutine [Rustam Z Khaliullin]
 !> \author Rustam Z Khaliullin
+! **************************************************************************************************
+!> \brief Estimates the noise of the loss function (Ha). The line search of the PCG optimizer
+!>        allows this much in its energy tests. Two sources are counted.
+!>        1. EPS_FILTER. Matrix blocks smaller than EPS_FILTER are dropped from the density
+!>           matrix, so the energy changes in steps. An error of EPS_FILTER in the density
+!>           matrix changes the energy by EPS_FILTER times an energy scale. The scale is
+!>           empirical (noise_e_scale): steps of 1 to 12 times EPS_FILTER (in Ha) were measured
+!>           in the benchmark of 19 molecules. The penalty and the multiplier term have no such
+!>           steps because the overlaps of the states are not filtered
+!>        2. Rounding. The energy is known to a few units of machine precision times |E| and
+!>           the penalty -C_P*ln(det(Phi)) to a few units of machine precision times C_P. In
+!>           the same benchmark the measured noise of the penalty was 2 to 5 times EPSILON*C_P
+!> \param tidft_env ...
+!> \param loss value of the loss function at the current point
+!> \return noise of the loss function, Ha
+!> \par History
+!>       2026.12 created
+! **************************************************************************************************
+   FUNCTION tidft_loss_function_noise(tidft_env, loss) RESULT(noise)
+
+      TYPE(tidft_env_type), INTENT(IN)                   :: tidft_env
+      REAL(KIND=dp), INTENT(IN)                          :: loss
+      REAL(KIND=dp)                                      :: noise
+
+      ! energy change per unit error of the density matrix, Ha
+      REAL(KIND=dp), PARAMETER                           :: noise_e_scale = 10.0_dp
+      ! safety factor of the rounding term
+      REAL(KIND=dp), PARAMETER                           :: noise_round_factor = 10.0_dp
+
+      REAL(KIND=dp)                                      :: c_p
+
+      c_p = 0.0_dp
+      IF (tidft_env%loss_function_components(3) .AND. tidft_env%nstates .GT. 1) &
+         c_p = ABS(tidft_env%interstate_nonorthogonality_penalty_coeff)
+
+      noise = tidft_env%eps_filter*noise_e_scale + &
+              noise_round_factor*EPSILON(1.0_dp)*(ABS(loss) + c_p)
+
+   END FUNCTION tidft_loss_function_noise
+
 ! **************************************************************************************************
    SUBROUTINE mainvar_to_loss_and_gradient(qs_env, tidft_env, &
       loss_components_out, gradient_out, gradient_convergence_out, silent)
