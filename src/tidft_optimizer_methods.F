@@ -797,7 +797,7 @@ CONTAINS
          grad_norm, energy_function, next_step_size_guess, &
          obj_function_ispin, objf_diff, objf_new, objf_old, penalty_func_new, step_size, t1, t2, &
          d1, d2, e_hi, e_lo, g_hi, g_lo, g_prev, t_hi, t_lo, t_new, t_prev, &
-         t_acc, t_first, g_first, k_curv, d_avail
+         t_acc, t_first, g_first, k_curv, d_avail, bracket_width, e_jump
       ! aeph: strong-Wolfe line search: sufficient decrease c1, energy noise eps_e (Ha),
       ! aeph: trials per direction before going back to the best point
       REAL(KIND=dp), PARAMETER                           :: c1 = 1.0E-4_dp, eps_e = 1.0E-10_dp
@@ -855,6 +855,7 @@ CONTAINS
          give_up = .FALSE.
          t_acc = optimizer%lin_search_step_size_guess ! aeph: seed = last accepted step
          floor_hit = .FALSE.
+         stalled = .FALSE.
 
          IF (unit_nr > 0) THEN
 
@@ -932,7 +933,9 @@ CONTAINS
             converged = (grad_norm .LE. optimizer%eps_error) .OR. floor_hit
             IF (converged .OR. (cg_iteration .GE. max_iter)) THEN
                ! aeph: never stop above the best point of the current line search
-               IF (iteration .EQ. 0 .OR. objf_new .LE. e_lo + eps_e .OR. &
+               ! the orbitals are back at the best point after a noise-floor return: this evaluation
+               ! ends the state whatever its energy, which is not reproducible below the noise
+               IF (iteration .EQ. 0 .OR. objf_new .LE. e_lo + eps_e .OR. floor_hit .OR. &
                    (converged .AND. objf_new .LE. e0 + eps_e)) prepare_to_exit = .TRUE.
             ENDIF
 
@@ -1136,24 +1139,39 @@ CONTAINS
                ELSE ! this is not the first line search
                   IF (give_up) THEN
                      ! no strong-Wolfe point in max_ls_iter trials: go back to the best point
+                     bracket_width = HUGE(1.0_dp)
+                     IF (bracketed) bracket_width = ABS(t_hi - t_lo)
+                     e_jump = e_hi - e_lo
+                     ! the upper end is the best point if it passed the Armijo test with a lower
+                     ! energy than the lower end (it is the upper end only because its slope is positive)
+                     IF (bracketed .AND. e_hi .LT. e_lo .AND. &
+                         e_hi .LE. e0 + c1*t_hi*g0 + eps_e) THEN
+                        t_lo = t_hi
+                        e_lo = e_hi
+                        g_lo = g_hi
+                     ENDIF
                      t_new = t_lo
-                     IF (.NOT. (-t_lo*g0 .GT. eps_e) .AND. beta .EQ. 0.0_dp) THEN
+                     ! the energy at the best point is not below the starting energy by more than the noise
+                     IF (.NOT. (e0 - e_lo .GT. eps_e) .AND. beta .EQ. 0.0_dp) THEN
                         ! aeph: largest decrease the slopes allow (first trial) against the energy jump of the bracket
                         k_curv = (g_first - g0)/t_first
                         d_avail = -g0*t_first
                         IF (k_curv .GT. 0.0_dp) d_avail = g0*g0/(2.0_dp*k_curv)
-                        IF (ABS(e_hi - e_lo) .LT. HUGE(1.0_dp) .AND. &
-                            d_avail .LE. 10.0_dp*MAX(eps_e, ABS(e_hi - e_lo)) .AND. &
+                        ! the energy jump is noise only if it persists in a bracket much narrower than
+                        ! the first trial; in a wide bracket it can be a real rise of the energy
+                        IF (ABS(e_jump) .LT. HUGE(1.0_dp) .AND. &
+                            bracket_width .LE. 1.0E-3_dp*ABS(t_first) .AND. &
+                            d_avail .LE. 10.0_dp*MAX(eps_e, ABS(e_jump)) .AND. &
                             grad_norm .LE. 10.0_dp*optimizer%eps_error) THEN
                            ! aeph: theta returns to t_lo; the next evaluation there ends the state
                            floor_hit = .TRUE.
                            IF (unit_nr > 0) WRITE (unit_nr, '(T2,A,3ES11.3)') &
-                              "Line search at noise floor (available dE, E jump, |g|):", d_avail, e_hi - e_lo, grad_norm
+                              "Line search at noise floor (available dE, E jump, |g|):", d_avail, e_jump, grad_norm
                            CPWARN("TIDFT state ended at the energy noise floor (EPS_FILTER steps)")
                         ELSE
                            IF (unit_nr > 0) WRITE (unit_nr, '(T2,A,3ES11.3)') &
                               "Line search stalled: no decrease along -P^-1.g (available dE, E jump, |g|):", &
-                              d_avail, e_hi - e_lo, grad_norm
+                              d_avail, e_jump, grad_norm
                            stalled = .TRUE.
                            prepare_to_exit = .TRUE.
                         ENDIF
@@ -1225,13 +1243,19 @@ CONTAINS
             CALL tidft_mainvar_orthonormalize(tidft_env)
          ENDIF
 
+         IF (stalled) converged = .FALSE.
          IF (converged .OR. (outer_iteration .GE. outer_max_iter)) THEN
             outer_prepare_to_exit = .TRUE.
          ENDIF
-         ! aeph: a stalled line search does not improve with outer restarts
+         ! A stalled line search restarts the outer loop: the orbitals are orthonormalized and the
+         ! preconditioners are rebuilt. A stall in the first direction after a restart ends the
+         ! state, because one more restart would start from the same point
          IF (stalled) THEN
-            converged = .FALSE.
-            outer_prepare_to_exit = .TRUE.
+            IF (outer_iteration .GT. 0 .AND. cg_iteration .LE. 1) THEN
+               outer_prepare_to_exit = .TRUE.
+            ELSE IF (unit_nr > 0 .AND. .NOT. outer_prepare_to_exit) THEN
+               WRITE (unit_nr, '(T2,A)') "Line search stalled: restarting the outer loop"
+            ENDIF
          ENDIF
 
          outer_iteration = outer_iteration + 1
