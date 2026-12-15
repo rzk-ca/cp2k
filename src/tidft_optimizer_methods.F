@@ -633,6 +633,11 @@ CONTAINS
       ENDDO
       DEALLOCATE(grad_penalty_update)
 
+      ! The optimizer has orthonormalized the variables after its last iteration. Rebuild the
+      ! stored orbitals, overlaps and Phi from them, so that the final values printed below and
+      ! the data kept for this state belong to the orthonormal orbitals
+      CALL tidft_refresh_after_orthonormalization(qs_env, tidft_env)
+
       IF (unit_nr > 0) THEN
 
          WRITE (unit_nr, '()')
@@ -689,6 +694,118 @@ CONTAINS
       tidft_env%tidft_optimizer_pcg%eps_error = save_eps_scf
 
    END SUBROUTINE penalty_strength_variation
+
+! **************************************************************************************************
+!> \brief Evaluates the loss function once more after the optimization of a state has ended.
+!>        The optimizer orthonormalizes the variables after its last iteration, but the
+!>        orbitals (mat_t), their overlap sigma, its inverse and Phi that are stored for the
+!>        state come from the last evaluation before that, with orbitals that are not
+!>        orthonormal. This evaluation rebuilds the stored quantities from the orthonormal
+!>        variables. A state that is kept fixed from here on has then one consistent set of
+!>        data, and its Phi_II is one to the accuracy of the orthonormalization.
+!>        The orthonormalization does not change the occupied space of a state. The energy,
+!>        det(Phi) and the overlaps with the other states must therefore stay the same, and
+!>        the gradient must stay small. The changes are printed, with a warning if the energy
+!>        changes by more than 10 times the noise of the loss function or if the gradient norm
+!>        exceeds 10 times the tolerance of the optimizer
+!> \param qs_env ...
+!> \param tidft_env ...
+!> \par History
+!>       2026.12 created
+! **************************************************************************************************
+   SUBROUTINE tidft_refresh_after_orthonormalization(qs_env, tidft_env)
+
+      TYPE(qs_environment_type), POINTER                 :: qs_env
+      TYPE(tidft_env_type), INTENT(INOUT)                :: tidft_env
+
+      CHARACTER(len=*), PARAMETER :: routineN = 'tidft_refresh_after_orthonormalization'
+
+      INTEGER                                            :: first_state, handle, stateI, unit_nr
+      REAL(KIND=dp)                                      :: det_before, energy_after, &
+                                                            energy_before, eps_error, grad_norm, &
+                                                            noise
+      REAL(KIND=dp), DIMENSION(100)                      :: loss_components
+      TYPE(cp_logger_type), POINTER                      :: logger
+      TYPE(tidft_optimizer_storage_type)                 :: optimizer_storage
+
+      CALL timeset(routineN, handle)
+
+      logger => cp_get_default_logger()
+      IF (logger%para_env%mepos == logger%para_env%source) THEN
+         unit_nr = cp_logger_get_default_unit_nr(logger, local=.TRUE.)
+      ELSE
+         unit_nr = -1
+      ENDIF
+
+      first_state = 1
+      IF (tidft_env%state_by_state) first_state = tidft_env%nstates
+
+      ! values of the last evaluation of the optimizer
+      energy_before = 0.0_dp
+      DO stateI = first_state, tidft_env%nstates
+         energy_before = energy_before + tidft_env%e_states(stateI)%state_energy
+      ENDDO
+      det_before = tidft_env%det_mat_phi
+
+      CALL tidft_optimizer_allocate_storage( &
+              data_storage = optimizer_storage, &
+              nstates = tidft_env%nstates, &
+              mat_var_template = tidft_env%e_states(1)%slater_det(1)%mat_var, &
+              mat_nn_template = tidft_env%mat_s, &
+              ncols_var = tidft_env%e_states(1)%slater_det(1)%ncols_var)
+
+      ! the vectors of the penalty preconditioner are not collected here
+      tidft_env%pp_capture = .FALSE.
+      loss_components(:) = 0.0_dp
+      CALL mainvar_to_loss_and_gradient( &
+              qs_env = qs_env, &
+              tidft_env = tidft_env, &
+              loss_components_out = loss_components, &
+              gradient_out = optimizer_storage%grad, &
+              gradient_convergence_out = optimizer_storage%grad_convergence)
+      CALL tidft_env%para_env%bcast(loss_components, tidft_env%para_env%source)
+      energy_after = loss_components(1)
+
+      CALL tidft_optimizer_gradient_norm( &
+              optimizer_storage%grad_convergence, &
+              tidft_env%tidft_optimizer_pcg%which_gnorm, &
+              grad_norm, &
+              tidft_env%e_states(1)%slater_det(1)%ncols_var, &
+              metric_inv = tidft_env%mat_s_inv)
+
+      CALL tidft_optimizer_deallocate_storage( &
+              data_storage = optimizer_storage, &
+              nstates = tidft_env%nstates, &
+              ncols_var = tidft_env%e_states(1)%slater_det(1)%ncols_var)
+
+      noise = tidft_loss_function_noise(tidft_env, SUM(loss_components))
+      eps_error = tidft_env%tidft_optimizer_pcg%eps_error
+
+      IF (unit_nr > 0) THEN
+         WRITE (unit_nr, '()')
+         WRITE (unit_nr, '(T2,A)') "Evaluation with the orthonormalized orbitals of the state"
+         IF (tidft_env%loss_function_components(1)) &
+            WRITE (unit_nr, '(T2,A59,ES20.6)') "Change of the energy:", energy_after - energy_before
+         IF (tidft_env%loss_function_components(3)) &
+            WRITE (unit_nr, '(T2,A59,ES20.6)') "Change of the interstate determinant:", &
+            tidft_env%det_mat_phi - det_before
+         WRITE (unit_nr, '(T2,A59,ES20.6)') "Gradient norm:", grad_norm
+         IF (tidft_env%loss_function_components(1) .AND. &
+             ABS(energy_after - energy_before) .GT. 10.0_dp*noise) THEN
+            WRITE (unit_nr, '(T2,A,ES10.2)') &
+               "WARNING: the orthonormalization has changed the energy by more than", 10.0_dp*noise
+            CPWARN("TIDFT: the energy of a state has changed after its orthonormalization")
+         ENDIF
+         IF (grad_norm .GT. 10.0_dp*eps_error) THEN
+            WRITE (unit_nr, '(T2,A,ES10.2)') &
+               "WARNING: the gradient norm after the orthonormalization exceeds", 10.0_dp*eps_error
+            CPWARN("TIDFT: large gradient of a state after its orthonormalization")
+         ENDIF
+      ENDIF
+
+      CALL timestop(handle)
+
+   END SUBROUTINE tidft_refresh_after_orthonormalization
 
 ! **************************************************************************************************
 !> \brief Detects a sign (gauge) flip of the current state's MOs since the last dual update
