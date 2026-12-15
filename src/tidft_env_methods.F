@@ -203,6 +203,11 @@ CONTAINS
          ! the input parser has converted the point to atomic units
          CALL section_vals_val_get(tidft_section, &
                  "DIPOLE_REFERENCE_POINT", r_vals=tidft_env%dipole_reference_point)
+         IF (tidft_env%dipole_reference_type /= use_mom_ref_user) THEN
+            CALL cp_warn(__LOCATION__, &
+                         "DIPOLE_REFERENCE_POINT is ignored: the point is used only "// &
+                         "with DIPOLE_REFERENCE_TYPE USER_DEFINED")
+         END IF
       ELSE
          NULLIFY (tidft_env%dipole_reference_point)
          IF (tidft_env%dipole_form == tddfpt_dipole_length .AND. &
@@ -244,12 +249,16 @@ CONTAINS
                                 r_val=tidft_env%interstate_nonorthogonality_penalty_coeff)
       tidft_env%interstate_nonorthogonality_penalty_coeff = &
          ABS(tidft_env%interstate_nonorthogonality_penalty_coeff)
-      ! The multipliers are updated in steps proportional to the penalty strength, so they
-      ! would never change with a zero strength, and the gradient of the multiplier term
-      ! is folded into a factor that divides by the strength
-      IF (tidft_env%multiplier_component .AND. &
+      ! The interstate term of excited states needs a positive strength. The strength grows
+      ! by multiplication, so a zero strength would stay zero and the states would never
+      ! become orthogonal. With MULTIPLIER_COMPONENT, which requires INTERSTATE_COMPONENT,
+      ! the multipliers are updated in steps proportional to the strength and the gradient
+      ! of the multiplier term is folded into a factor that divides by the strength
+      IF (tidft_env%loss_function_components(3) .AND. tidft_env%nstates .GT. 1 .AND. &
           tidft_env%interstate_nonorthogonality_penalty_coeff .LE. 0.0_dp) THEN
-         CPABORT("MULTIPLIER_COMPONENT requires a positive INTERSTATE_NON_PENALTY_STRENGTH")
+         CALL cp_abort(__LOCATION__, &
+                       "INTERSTATE_COMPONENT with excited states requires a positive "// &
+                       "INTERSTATE_NON_PENALTY_STRENGTH")
       ENDIF
       CALL section_vals_val_get(penalty_section, &
                                 "INTRASTATE_NON_PENALTY_STRENGTH", &

@@ -152,6 +152,10 @@ MODULE tidft_post_scf
    LOGICAL, PARAMETER :: debug_mode = .FALSE.
    LOGICAL, PARAMETER :: safe_mode = .FALSE.
 
+   ! A state closer in energy to the ground state than this threshold (a.u.) is treated as
+   ! degenerate with it: the velocity form of its transition dipole is not defined
+   REAL(kind=dp), PARAMETER :: degeneracy_threshold = 1.0E-4_dp
+
 CONTAINS
 
 ! **************************************************************************************************
@@ -177,13 +181,15 @@ CONTAINS
       TYPE(qs_ks_env_type), POINTER                      :: ks_env
       INTEGER                                            :: unit_nr
       CHARACTER(len=2)                                   :: lsd_str
-      CHARACTER(len=20)                                  :: mult_str
+      CHARACTER(len=20)                                  :: mult_str, count_str, &
+                                                            threshold_str
       INTEGER                                            :: handle, ideriv, ispin, &
                                                             istate, nspins, &
                                                             nstates, idet, &
                                                             indexGS, indexES, &
                                                             nderivs, ndets
-      LOGICAL                                            :: flip_check
+      LOGICAL                                            :: dipoles_computed, flip_check
+      LOGICAL, ALLOCATABLE, DIMENSION(:)                 :: dipole_defined
       REAL(kind=dp)                                      :: osc_strength, &
                                                             excitationE, &
                                                             normalization, &
@@ -216,67 +222,73 @@ CONTAINS
       ndets=1
       IF (tidft_env%triplet_correction) ndets = 2
 
+      ! Closed-shell determinants (nspins = 1) that are orthogonal to each other differ in
+      ! two spin orbitals at least: their transition dipoles are zero and are not computed.
+      dipoles_computed = nspins .NE. 1 .OR. debug_mode
+
       ! Components of the operator of the transition dipoles in the AO basis
       NULLIFY (dipole_ao_xyz, matrix_s)
-      CALL get_qs_env(qs_env, matrix_s=matrix_s)
-      CALL dbcsr_allocate_matrix_set(dipole_ao_xyz, nderivs)
+      IF (dipoles_computed) THEN
+         CALL get_qs_env(qs_env, matrix_s=matrix_s)
+         CALL dbcsr_allocate_matrix_set(dipole_ao_xyz, nderivs)
 
-      SELECT CASE (tidft_env%dipole_form)
-      CASE (tddfpt_dipole_length)
+         SELECT CASE (tidft_env%dipole_form)
+         CASE (tddfpt_dipole_length)
 
-         ! the position operator is not defined in a periodic cell
-         NULLIFY (pw_env, poisson_env)
-         CALL get_qs_env(qs_env, pw_env=pw_env)
-         CALL pw_env_get(pw_env, poisson_env=poisson_env)
-         IF (COUNT(poisson_env%parameters%periodic == 1) /= 0) THEN
-            CALL cp_warn(__LOCATION__, &
-                         "Non-periodic Poisson solver (PERIODIC none) is needed "// &
-                         "for oscillator strengths based on the length operator")
-         END IF
+            ! the position operator is not defined in a periodic cell
+            NULLIFY (pw_env, poisson_env)
+            CALL get_qs_env(qs_env, pw_env=pw_env)
+            CALL pw_env_get(pw_env, poisson_env=poisson_env)
+            IF (COUNT(poisson_env%parameters%periodic == 1) /= 0) THEN
+               CALL cp_warn(__LOCATION__, &
+                            "Non-periodic Poisson solver (PERIODIC none) is needed "// &
+                            "for oscillator strengths based on the length operator")
+            END IF
 
-         !aeph: Final QS overlap filters by EPS_FILTER, rRc_xyz_ao should use original matrices template
-         DO ideriv = 1, nderivs
-            CALL dbcsr_init_p(dipole_ao_xyz(ideriv)%matrix)
-            CALL dbcsr_copy(dipole_ao_xyz(ideriv)%matrix, matrix_s(1)%matrix) !was tidft_env%mat_s
-            CALL dbcsr_set(dipole_ao_xyz(ideriv)%matrix, 0.0_dp) ! aeph: otherwise the operator is r + S
-         END DO
+            !aeph: Final QS overlap filters by EPS_FILTER, rRc_xyz_ao should use original matrices template
+            DO ideriv = 1, nderivs
+               CALL dbcsr_init_p(dipole_ao_xyz(ideriv)%matrix)
+               CALL dbcsr_copy(dipole_ao_xyz(ideriv)%matrix, matrix_s(1)%matrix) !was tidft_env%mat_s
+               CALL dbcsr_set(dipole_ao_xyz(ideriv)%matrix, 0.0_dp) ! aeph: otherwise the operator is r + S
+            END DO
 
-         CALL get_reference_point( &
-                 rpoint=reference_point, &
-                 qs_env=qs_env, &
-                 reference=tidft_env%dipole_reference_type, &
-                 ref_point=tidft_env%dipole_reference_point)
+            CALL get_reference_point( &
+                    rpoint=reference_point, &
+                    qs_env=qs_env, &
+                    reference=tidft_env%dipole_reference_type, &
+                    ref_point=tidft_env%dipole_reference_point)
 
-         ! Compute the dipole matrix in the AO basis set
-         CALL rRc_xyz_ao( &
-                 op=dipole_ao_xyz, &
-                 qs_env=qs_env, &
-                 rc=reference_point, &
-                 order=1, &
-                 minimum_image=.FALSE., &
-                 soft=.FALSE.)
+            ! Compute the dipole matrix in the AO basis set
+            CALL rRc_xyz_ao( &
+                    op=dipole_ao_xyz, &
+                    qs_env=qs_env, &
+                    rc=reference_point, &
+                    order=1, &
+                    minimum_image=.FALSE., &
+                    soft=.FALSE.)
 
-      CASE (tddfpt_dipole_velocity)
+         CASE (tddfpt_dipole_velocity)
 
-         ! The derivatives of the overlap matrix with respect to the position of the first
-         ! basis function are the matrices of the gradient operator, <mu|d/dr|nu>.
-         ! They are antisymmetric and are expanded into full matrices here
-         NULLIFY (ks_env, sab_orb, scrm)
-         CALL get_qs_env(qs_env, ks_env=ks_env, sab_orb=sab_orb)
-         CALL build_overlap_matrix(ks_env, matrix_s=scrm, nderivative=1, &
-                                   basis_type_a="ORB", basis_type_b="ORB", &
-                                   sab_nl=sab_orb)
-         DO ideriv = 1, nderivs
-            CALL dbcsr_init_p(dipole_ao_xyz(ideriv)%matrix)
-            CALL dbcsr_create(dipole_ao_xyz(ideriv)%matrix, template=scrm(ideriv + 1)%matrix, &
-                              matrix_type=dbcsr_type_no_symmetry)
-            CALL dbcsr_desymmetrize(scrm(ideriv + 1)%matrix, dipole_ao_xyz(ideriv)%matrix)
-         END DO
-         CALL dbcsr_deallocate_matrix_set(scrm)
+            ! The derivatives of the overlap matrix with respect to the position of the first
+            ! basis function are the matrices of the gradient operator, <mu|d/dr|nu>.
+            ! They are antisymmetric and are expanded into full matrices here
+            NULLIFY (ks_env, sab_orb, scrm)
+            CALL get_qs_env(qs_env, ks_env=ks_env, sab_orb=sab_orb)
+            CALL build_overlap_matrix(ks_env, matrix_s=scrm, nderivative=1, &
+                                      basis_type_a="ORB", basis_type_b="ORB", &
+                                      sab_nl=sab_orb)
+            DO ideriv = 1, nderivs
+               CALL dbcsr_init_p(dipole_ao_xyz(ideriv)%matrix)
+               CALL dbcsr_create(dipole_ao_xyz(ideriv)%matrix, template=scrm(ideriv + 1)%matrix, &
+                                 matrix_type=dbcsr_type_no_symmetry)
+               CALL dbcsr_desymmetrize(scrm(ideriv + 1)%matrix, dipole_ao_xyz(ideriv)%matrix)
+            END DO
+            CALL dbcsr_deallocate_matrix_set(scrm)
 
-      CASE DEFAULT
-         CPABORT("Unknown form of the dipole operator")
-      END SELECT
+         CASE DEFAULT
+            CPABORT("Unknown form of the dipole operator")
+         END SELECT
+      ENDIF
 
       ALLOCATE(index_true(nstates))
       ALLOCATE(energies(nstates))
@@ -294,6 +306,9 @@ CONTAINS
       ! transition dipole moment
       ALLOCATE (trans_dipoles_from_GS(nstates, nderivs))
       trans_dipoles_from_GS(:, :) = 0.0_dp
+      ! false for the states whose transition dipole cannot be given in the chosen form
+      ALLOCATE (dipole_defined(nstates))
+      dipole_defined(:) = .TRUE.
 
       ! excitation numbers
       ALLOCATE (excitation_number(nstates, 2)) ! second dim is spin
@@ -310,9 +325,7 @@ CONTAINS
       !    <I|D|J'> = (<I|D|J> - s <I|D|I>)/SQRT(1 - s^2)
       ! Without the projection the result contains s times the dipole moment of the ground
       ! state and depends on the reference point of the operator.
-      ! Closed-shell determinants (nspins = 1) that are orthogonal to each other differ in
-      ! two spin orbitals at least: their transition dipoles are zero and are not computed.
-      IF (nspins .NE. 1 .OR. debug_mode) THEN
+      IF (dipoles_computed) THEN
 
          ALLOCATE (state_norm(nstates), elements(nderivs), elements_reverse(nderivs), dipole_GS(nderivs))
 
@@ -382,10 +395,16 @@ CONTAINS
                ENDIF
             ENDIF
 
-            ! <I|r|J> = <I|grad|J>/(E_J - E_I) because [r,H] = grad
+            ! <I|r|J> = <I|grad|J>/(E_J - E_I) because [r,H] = grad. For a state that is
+            ! degenerate with the ground state the ratio is not defined: no value is given
             IF (tidft_env%dipole_form .EQ. tddfpt_dipole_velocity) THEN
-               trans_dipoles_from_GS(indexES, :) = trans_dipoles_from_GS(indexES, :)/ &
-                                                   (energies(indexES) - energies(indexGS))
+               excitationE = energies(indexES) - energies(indexGS)
+               IF (excitationE .LT. degeneracy_threshold) THEN
+                  dipole_defined(indexES) = .FALSE.
+                  trans_dipoles_from_GS(indexES, :) = 0.0_dp
+               ELSE
+                  trans_dipoles_from_GS(indexES, :) = trans_dipoles_from_GS(indexES, :)/excitationE
+               ENDIF
             ENDIF
 
          ENDDO
@@ -431,6 +450,17 @@ CONTAINS
                ENDDO
             ENDIF
             trans_dipoles_from_GS(:, :) = 0.0_dp
+            dipole_defined(:) = .TRUE.
+         ENDIF
+
+         IF (.NOT. ALL(dipole_defined)) THEN
+            CALL integer_to_string(COUNT(.NOT. dipole_defined), count_str)
+            WRITE (threshold_str, '(ES8.1E2)') degeneracy_threshold
+            CALL cp_warn(__LOCATION__, &
+                         "The velocity form of the transition dipole is not defined for "// &
+                         TRIM(count_str)//" state(s) that are within "// &
+                         TRIM(ADJUSTL(threshold_str))//" a.u. of the ground state: "// &
+                         "their transition dipoles and oscillator strengths are not printed")
          ENDIF
 
          DEALLOCATE (state_norm, elements, elements_reverse, dipole_GS)
@@ -535,10 +565,12 @@ CONTAINS
             WRITE (unit_nr, '(1X,A,A,A)') TRIM(lsd_str), &
                "-TIDFT states: single Slater determinants, N(alpha) - N(beta) = ", TRIM(mult_str)
          ENDIF
-         IF (tidft_env%dipole_form .EQ. tddfpt_dipole_velocity) THEN
-            WRITE (unit_nr, '(1X,A)') "Transition dipoles calculated using velocity formulation"
-         ELSE
-            WRITE (unit_nr, '(1X,A)') "Transition dipoles calculated using length formulation"
+         IF (dipoles_computed) THEN
+            IF (tidft_env%dipole_form .EQ. tddfpt_dipole_velocity) THEN
+               WRITE (unit_nr, '(1X,A)') "Transition dipoles calculated using velocity formulation"
+            ELSE
+               WRITE (unit_nr, '(1X,A)') "Transition dipoles calculated using length formulation"
+            ENDIF
          ENDIF
          WRITE (unit_nr, '(T2,A)') REPEAT("=", 79)
 
@@ -581,20 +613,31 @@ CONTAINS
          excitationE = energies(indexES) - energies(indexGS)
          tidft_env%e_states(indexES)%excitation_energy = excitationE
 
+         ! zero is stored for a state without a defined transition dipole
          osc_strength = 2.0_dp/3.0_dp * excitationE * &
             accurate_dot_product(trans_dipoles_from_GS(indexES, :), trans_dipoles_from_GS(indexES, :))
          tidft_env%e_states(indexES)%osc_strength = osc_strength
 
          IF (unit_nr > 0) THEN
 
-            WRITE (unit_nr, '(1X,A6,I5,I5,F20.10,F7.2,3ES9.1E2,ES9.2E2)') &
-               "TIDFT|", &
-               istate-1, &
-               indexES, &
-               tidft_env%e_states(indexES)%state_energy, &
-               excitationE*evolt, &
-               trans_dipoles_from_GS(indexES, 1:nderivs), &
-               osc_strength
+            IF (dipole_defined(indexES)) THEN
+               WRITE (unit_nr, '(1X,A6,I5,I5,F20.10,F7.2,3ES9.1E2,ES9.2E2)') &
+                  "TIDFT|", &
+                  istate-1, &
+                  indexES, &
+                  tidft_env%e_states(indexES)%state_energy, &
+                  excitationE*evolt, &
+                  trans_dipoles_from_GS(indexES, 1:nderivs), &
+                  osc_strength
+            ELSE
+               WRITE (unit_nr, '(1X,A6,I5,I5,F20.10,F7.2,4A9)') &
+                  "TIDFT|", &
+                  istate-1, &
+                  indexES, &
+                  tidft_env%e_states(indexES)%state_energy, &
+                  excitationE*evolt, &
+                  "n/a", "n/a", "n/a", "n/a"
+            ENDIF
 
          END IF
 
@@ -614,6 +657,13 @@ CONTAINS
                "it mixes singlet and triplet. For a singly excited determinant the oscillator"
             WRITE (unit_nr, '(T2,A)') &
                "strength of the singlet is about twice the printed value."
+         ENDIF
+         IF (.NOT. ALL(dipole_defined)) THEN
+            WRITE (unit_nr, '(T2,A,ES7.1E2,A)') &
+               "n/a: the state is within ", degeneracy_threshold, &
+               " a.u. of the ground state. The velocity"
+            WRITE (unit_nr, '(T2,A)') &
+               "form divides by the excitation energy and is not defined for such states."
          ENDIF
       ENDIF
 
@@ -742,8 +792,9 @@ CONTAINS
       DEALLOCATE(fake_e_per_block)
       ! ==================================
 
-      CALL dbcsr_deallocate_matrix_set(dipole_ao_xyz)
+      IF (dipoles_computed) CALL dbcsr_deallocate_matrix_set(dipole_ao_xyz)
       DEALLOCATE(excitation_number)
+      DEALLOCATE(dipole_defined)
       DEALLOCATE(trans_dipoles_from_GS)
       DEALLOCATE(energies) 
       DEALLOCATE(energies_temp) 

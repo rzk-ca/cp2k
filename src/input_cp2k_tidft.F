@@ -215,7 +215,9 @@ CONTAINS
                                         "Gradient operator divided by the excitation energy. "// &
                                         "The commutators of the position operator with the "// &
                                         "non-local pseudopotentials and with the exact "// &
-                                        "exchange are neglected."), &
+                                        "exchange are neglected. No transition dipole is "// &
+                                        "printed for a state within 1.0E-4 a.u. of the "// &
+                                        "ground state."), &
                           enum_i_vals=(/tddfpt_dipole_length, tddfpt_dipole_velocity/), &
                           default_i_val=tddfpt_dipole_length)
       CALL section_add_keyword(section, keyword)
@@ -241,7 +243,8 @@ CONTAINS
       CALL keyword_release(keyword)
 
       CALL keyword_create(keyword, __LOCATION__, name="DIPOLE_REFERENCE_POINT", &
-                          description="User-defined reference point in the dipole moment calculation.", &
+                          description="User-defined reference point in the dipole moment calculation. "// &
+                          "Used only with DIPOLE_REFERENCE_TYPE USER_DEFINED.", &
                           usage="DIPOLE_REFERENCE_POINT x y z", &
                           repeats=.FALSE., n_var=3, type_of_var=real_t, unit_str='angstrom')
       CALL section_add_keyword(section, keyword)
@@ -535,7 +538,9 @@ CONTAINS
       CALL keyword_release(keyword)
 
       CALL keyword_create(keyword, __LOCATION__, name="INTERSTATE_NON_PENALTY_STRENGTH", &
-                          description="Strength of the interstate nonorthogonality penalty term.", &
+                          description="Strength of the interstate nonorthogonality penalty term. "// &
+                          "Must not be zero if INTERSTATE_COMPONENT is on and excited states "// &
+                          "are requested.", &
                           usage="INTERSTATE_NON_PENALTY_STRENGTH 0.5", &
                           default_r_val=0.1_dp)
       CALL section_add_keyword(section, keyword)
