@@ -1762,8 +1762,17 @@ CONTAINS
 
                IF ( nmos_stateI .GT. 0) THEN
 
-                  ! compute sigma unless it is already computed with the energy
-                  IF (.NOT.energy_component) THEN
+                  ! compute sigma unless it is already computed with the energy.
+                  ! The interstate term multiplies the errors of sigma by the penalty strength,
+                  ! so with this term sigma is computed again, without the filter
+                  IF (interstate_penalty_component) THEN
+                     CALL get_overlap(bra=tidft_env%e_states(stateI)%slater_det(idet)%mat_t(ispin), &
+                                      ket=tidft_env%e_states(stateI)%slater_det(idet)%mat_t(ispin), &
+                                      overlap=tidft_env%mat_sigma(stateI,stateI,idet,ispin), &
+                                      metric=tidft_env%mat_s, &
+                                      retain_overlap_sparsity=.FALSE., &
+                                      eps_filter=0.0_dp)
+                  ELSE IF (.NOT.energy_component) THEN
                      CALL get_overlap(bra=tidft_env%e_states(stateI)%slater_det(idet)%mat_t(ispin), &
                                       ket=tidft_env%e_states(stateI)%slater_det(idet)%mat_t(ispin), &
                                       overlap=tidft_env%mat_sigma(stateI,stateI,idet,ispin), &
@@ -1876,15 +1885,21 @@ CONTAINS
 
                         IF ( nmos_stateJ .GT. 0) THEN
 
-                           ! skip the (I,I) overlap if it has been computed with energy or intrastate
-                           not_evaluated = .NOT. (energy_component .OR. intrastate_penalty_component)
+                           ! The overlaps of the states are not filtered: their errors are multiplied
+                           ! by the penalty strength, and they are small matrices (occupied by occupied)
+                           ! that go to dense determinants and adjugates.
+                           ! Skip the (I,I) overlap if the intrastate term has computed it. The (I,I)
+                           ! overlap that comes with the energy is filtered, so it is computed again
+                           ! for the states being optimized
+                           not_evaluated = (.NOT. intrastate_penalty_component) .AND. &
+                                           ((.NOT. energy_component) .OR. stateI .GE. first_state)
                            IF ( stateI.NE.stateJ .OR. not_evaluated ) THEN
                               CALL get_overlap(bra=tidft_env%e_states(stateI)%slater_det(idet)%mat_t(ispin), &
                                                ket=tidft_env%e_states(stateJ)%slater_det(idet)%mat_t(ispin), &
                                                overlap=tidft_env%mat_sigma(stateI,stateJ,idet,ispin), &
                                                metric=tidft_env%mat_s, &
                                                retain_overlap_sparsity=.FALSE., &
-                                               eps_filter=tidft_env%eps_filter)
+                                               eps_filter=0.0_dp)
                               !CALL dbcsr_print(tidft_env%mat_sigma(stateI,stateJ,idet,ispin))
                            ENDIF
                            ! compute the determinant and save it to the Phi matrix
@@ -2121,7 +2136,10 @@ CONTAINS
                   ! This means compute for triplet_correction==.FALSE. .OR. idet.EQ.2
                   IF (energy_component .OR. (.NOT.tidft_env%triplet_correction) .OR. idet.EQ.2 ) THEN
 
-                     IF (.NOT.energy_component) THEN
+                     ! The inverse that comes with the energy is filtered at EPS_FILTER. The interstate
+                     ! term multiplies it by -2*lambda_eff, so it is recomputed here without the filter
+                     ! from the overlap of the state, which is not filtered either with this term
+                     IF ((.NOT.energy_component) .OR. interstate_penalty_component) THEN
                      !invert using cholesky for dense matrices
                         CALL dbcsr_copy(tidft_env%mat_sigma_inv(stateI,idet,ispin), &
                                 tidft_env%mat_sigma(stateI,stateI,idet,ispin))
@@ -2315,12 +2333,13 @@ CONTAINS
                         CALL dbcsr_set_diag(tempOO1, diagonal)
                         CALL dbcsr_filter(tempOO1, tidft_env%eps_filter)
                         DEALLOCATE(diagonal)
-                        ! S.T
+                        ! S.T (not filtered: the interstate term below uses it for J = I
+                        ! and multiplies it by -2*lambda_eff)
                         CALL dbcsr_multiply("N", "N", 1.0_dp, &
                                 tidft_env%mat_s, &
                                 tidft_env%e_states(stateI)%slater_det(idet)%mat_t(ispin), &
                                 0.0_dp, ST, &
-                                filter_eps=tidft_env%eps_filter)
+                                filter_eps=0.0_dp)
                         ! G = G - ST.d^(-1)
                         CALL dbcsr_multiply("N", "N", -1.0_dp, &
                                 ST, &
