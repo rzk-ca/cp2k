@@ -387,8 +387,11 @@ CONTAINS
       IF (optimizer_type .EQ. optimizer_pcg) THEN
 
          CALL keyword_create(keyword, __LOCATION__, name="LIN_SEARCH_EPS_ERROR", &
-                             description="Target value of the gradient norm during the linear search", &
-                             usage="LIN_SEARCH_EPS_ERROR 1.E-2", default_r_val=1.0E-3_dp)
+                             description="Curvature parameter c2 of the strong-Wolfe line search. "// &
+                             "A trial step t along the search direction is accepted when the energy has "// &
+                             "decreased sufficiently and the slope g along the direction satisfies "// &
+                             "|g(t)| <= c2*|g(0)|. Values from 0.1 to 0.5 give an inexact line search.", &
+                             usage="LIN_SEARCH_EPS_ERROR 0.2", default_r_val=0.1_dp)
          CALL section_add_keyword(section, keyword)
          CALL keyword_release(keyword)
 

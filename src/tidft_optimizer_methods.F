@@ -800,6 +800,8 @@ CONTAINS
          t_acc, t_first, g_first, k_curv, d_avail, bracket_width, e_jump
       ! aeph: strong-Wolfe line search: sufficient decrease c1, energy noise eps_e (Ha),
       ! aeph: trials per direction before going back to the best point
+      ! c1 = 1.0E-4 is the value recommended for the sufficient-decrease (Armijo) condition by
+      ! J. Nocedal and S. J. Wright, Numerical Optimization, 2nd ed. (Springer, 2006), Section 3.1
       REAL(KIND=dp), PARAMETER                           :: c1 = 1.0E-4_dp, eps_e = 1.0E-10_dp
       INTEGER, PARAMETER                                 :: max_ls_iter = 20
       REAL(KIND=dp), DIMENSION(100)                      :: loss_components
