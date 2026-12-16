@@ -2113,6 +2113,10 @@ CONTAINS
             DetDiagonalPhi = DetDiagonalPhi * tidft_env%mat_phi(ivar,ivar)
          ENDDO
          CALL determinant_local(tidft_env%mat_phi, tidft_env%det_mat_phi, nstates)
+         ! Every rank calls LAPACK separately and the last digits may differ. The convergence
+         ! thresholds and the exit tests depend on det(Phi) and on Phi^-1 (below), so all ranks
+         ! use the values of the source rank. Otherwise they could leave a loop at different times
+         CALL tidft_env%para_env%bcast(tidft_env%det_mat_phi, tidft_env%para_env%source)
          tidft_env%det_mat_phi = tidft_env%det_mat_phi/DetDiagonalPhi
          
          ! aeph: abort if det(Phi) LE 0.0
@@ -2171,6 +2175,7 @@ CONTAINS
          ! Phi^-1 is needed by the gradient and by the multiplier term
          tidft_env%mat_phi_inv(:,:)=tidft_env%mat_phi(:,:)
          CALL matrix_invert_local(tidft_env%mat_phi_inv, nstates)
+         CALL tidft_env%para_env%bcast(tidft_env%mat_phi_inv, tidft_env%para_env%source)
 
          ! Signed-overlap multiplier term for the current state I = nstates
          !   SUM_J mu_J * g_IJ,  g_IJ = Phi_IJ / SQRT(Phi_II * Phi_JJ)
