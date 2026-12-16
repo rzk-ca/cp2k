@@ -1491,7 +1491,7 @@ CONTAINS
                                                             determinant_spd, &
                                                             multiplier_term, g_IJ, &
                                                             mult_pair_factor, mult_self_factor, &
-                                                            pp_coef, pp_s
+                                                            pp_coef, pp_s, spin_factor
       INTEGER                                            :: pp_ipair, pp_iside
       ! aeph: old floor for det(Phi) 
       !REAL(KIND=dp), PARAMETER                          :: eps_det = 1.0E-10_dp
@@ -1917,8 +1917,11 @@ CONTAINS
                idet = 1
             ENDIF
 
-            ! RZK-WARNING: for nspins = 1 should the terms be multiplied
-            ! by 2 for consistency? are gradients multiplied by 2?
+            ! With nspins = 1 the loop below visits one spin channel, but the term belongs to both:
+            ! gradVAR_scale_split_increment multiplies its gradient by 2. The value needs the same
+            ! factor, because the line search compares changes of the value with the slope
+            spin_factor = 1.0_dp
+            IF (nspins .EQ. 1) spin_factor = 2.0_dp
             tidft_env%omega_intra(stateI, :) = 0.0_dp
             DO ispin = 1, nspins
 
@@ -1999,12 +2002,12 @@ CONTAINS
                      - ( LOG(tidft_env%mat_phi_spin(stateI,stateI,ispin)) - LOG(DetDiagonalSigma) )
 
                   intrastate_nonorthogonality_penalty = intrastate_nonorthogonality_penalty + &
-                     tidft_env%intrastate_nonorthogonality_penalty_coeff(stateI) * &
+                     spin_factor * tidft_env%intrastate_nonorthogonality_penalty_coeff(stateI) * &
                      tidft_env%omega_intra(stateI, ispin)
 
                   ! Save each component of the gradient wrt to the INTRAstate penalty stregth
                   tidft_env%grad_wrt_penalty_coeff(stateI) = tidft_env%grad_wrt_penalty_coeff(stateI) + &
-                     tidft_env%omega_intra(stateI, ispin)
+                     spin_factor * tidft_env%omega_intra(stateI, ispin)
 
                ENDIF ! zero MOs for state I
 
