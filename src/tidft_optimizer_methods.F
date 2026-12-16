@@ -1412,13 +1412,6 @@ CONTAINS
    END SUBROUTINE tidft_optimize_pcg
 
 ! **************************************************************************************************
-!> \brief Use main variable to compute MOs, DMs, KSs, energy and energy gradients
-!> \param qs_env ...
-!> \param tidft_env ...
-!> \par History
-!>       2022.05 created as a separate subroutine [Rustam Z Khaliullin]
-!> \author Rustam Z Khaliullin
-! **************************************************************************************************
 !> \brief Estimates the noise of the loss function (Ha). The line search of the PCG optimizer
 !>        allows this much in its energy tests. Two sources are counted.
 !>        1. EPS_FILTER. Matrix blocks smaller than EPS_FILTER are dropped from the density
@@ -1458,6 +1451,13 @@ CONTAINS
 
    END FUNCTION tidft_loss_function_noise
 
+! **************************************************************************************************
+!> \brief Use main variable to compute MOs, DMs, KSs, energy and energy gradients
+!> \param qs_env ...
+!> \param tidft_env ...
+!> \par History
+!>       2022.05 created as a separate subroutine [Rustam Z Khaliullin]
+!> \author Rustam Z Khaliullin
 ! **************************************************************************************************
    SUBROUTINE mainvar_to_loss_and_gradient(qs_env, tidft_env, &
       loss_components_out, gradient_out, gradient_convergence_out, silent)

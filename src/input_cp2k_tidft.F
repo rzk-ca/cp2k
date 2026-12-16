@@ -306,7 +306,8 @@ CONTAINS
 
       ! add common keywords
       CALL keyword_create(keyword, __LOCATION__, name="MAX_ITER", &
-                          description="Maximum number of iterations", &
+                          description="Maximum number of search directions in one outer iteration. "// &
+                          "The trial steps of the line search (at most 20 per direction) are not counted.", &
                           usage="MAX_ITER 100", default_i_val=20)
       CALL section_add_keyword(section, keyword)
       CALL keyword_release(keyword)
@@ -400,7 +401,9 @@ CONTAINS
          CALL keyword_release(keyword)
 
          CALL keyword_create(keyword, __LOCATION__, name="LIN_SEARCH_STEP_SIZE_GUESS", &
-                             description="The size of the first step in the linear search", &
+                             description="Size of the first trial step along the first search direction of "// &
+                             "each outer iteration and after a line search that found no acceptable point. "// &
+                             "The other directions start from the last accepted step.", &
                              usage="LIN_SEARCH_STEP_SIZE_GUESS 0.1", default_r_val=1.0_dp)
          CALL section_add_keyword(section, keyword)
          CALL keyword_release(keyword)
