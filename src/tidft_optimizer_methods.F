@@ -3150,6 +3150,19 @@ CONTAINS
          ENDDO ! ivar
       ENDDO ! stateI
 
+      ! the last displacement is still in the environment: put the variables back and evaluate
+      ! once more, so that the stored orbitals, overlaps, Phi and energies belong to them
+      CALL tidft_optimizer_mainvar_copy_to_env( &
+              tidft_env, &
+              mat_x0)
+      loss(:) = 0.0_dp
+      CALL mainvar_to_loss_and_gradient( &
+              qs_env = qs_env, &
+              tidft_env = tidft_env, &
+              loss_components_out = loss, &
+              gradient_out = grad, &
+              silent = .TRUE.)
+
       IF (unit_nr > 0) THEN
          WRITE(*,*)
          WRITE(*,*) "NUMERICAL GRADIENT"
