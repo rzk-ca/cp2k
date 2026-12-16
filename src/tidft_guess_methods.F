@@ -870,6 +870,9 @@ CONTAINS
             CALL dbcsr_set_diag(tidft_env%mat_sigma_inv(estate,idet,ispin), diagonal)
             CALL dbcsr_filter(tidft_env%mat_sigma_inv(estate,idet,ispin), tidft_env%eps_filter)
             DEALLOCATE (diagonal)
+            ! aeph: det(sigma) = 1, frozen states never recompute it. With SPIN_PURE Phi belongs to the
+            ! triplet determinant, whose orbitals are not changed here
+            IF (.NOT. tidft_env%triplet_correction) tidft_env%mat_phi_spin(estate,estate,ispin) = 1.0_dp
 
             CALL dbcsr_release(tempNO1)
             CALL dbcsr_release(tempOO1)

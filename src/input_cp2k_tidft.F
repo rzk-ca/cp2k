@@ -110,7 +110,11 @@ CONTAINS
       CALL keyword_release(keyword)
 
       CALL keyword_create(keyword, __LOCATION__, name="SPIN_PURE", &
-                          description="Obtain spin pure electronic states.", &
+                          description="Obtain spin pure electronic states. For open-shell singlets "// &
+                          "(ROKS, multiplicity 1, MAX_UNPAIR 1) this is the two-determinant method "// &
+                          "with the energy 2*E(mixed) - E(triplet). It is switched off at present: "// &
+                          "such a run stops at the start, because the fixes of this method are not "// &
+                          "yet implemented.", &
                           usage="SPIN_PURE .TRUE.", default_l_val=.FALSE., &
                           lone_keyword_l_val=.TRUE.)
       CALL section_add_keyword(section, keyword)
@@ -315,7 +319,8 @@ CONTAINS
 
       ! add common keywords
       CALL keyword_create(keyword, __LOCATION__, name="MAX_ITER", &
-                          description="Maximum number of iterations", &
+                          description="Maximum number of search directions in one outer iteration. "// &
+                          "The trial steps of the line search (at most 20 per direction) are not counted.", &
                           usage="MAX_ITER 100", default_i_val=20)
       CALL section_add_keyword(section, keyword)
       CALL keyword_release(keyword)
@@ -400,13 +405,18 @@ CONTAINS
       IF (optimizer_type .EQ. optimizer_pcg) THEN
 
          CALL keyword_create(keyword, __LOCATION__, name="LIN_SEARCH_EPS_ERROR", &
-                             description="Target value of the gradient norm during the linear search", &
-                             usage="LIN_SEARCH_EPS_ERROR 1.E-2", default_r_val=1.0E-3_dp)
+                             description="Curvature parameter c2 of the strong-Wolfe line search. "// &
+                             "A trial step t along the search direction is accepted when the energy has "// &
+                             "decreased sufficiently and the slope g along the direction satisfies "// &
+                             "|g(t)| <= c2*|g(0)|. Values from 0.1 to 0.5 give an inexact line search.", &
+                             usage="LIN_SEARCH_EPS_ERROR 0.2", default_r_val=0.1_dp)
          CALL section_add_keyword(section, keyword)
          CALL keyword_release(keyword)
 
          CALL keyword_create(keyword, __LOCATION__, name="LIN_SEARCH_STEP_SIZE_GUESS", &
-                             description="The size of the first step in the linear search", &
+                             description="Size of the first trial step along the first search direction of "// &
+                             "each outer iteration and after a line search that found no acceptable point. "// &
+                             "The other directions start from the last accepted step.", &
                              usage="LIN_SEARCH_STEP_SIZE_GUESS 0.1", default_r_val=1.0_dp)
          CALL section_add_keyword(section, keyword)
          CALL keyword_release(keyword)

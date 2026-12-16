@@ -513,6 +513,15 @@ CONTAINS
       ENDDO
       DEALLOCATE(grad_penalty_update)
 
+      ! The optimizer has orthonormalized the variables after its last iteration. Rebuild the
+      ! stored orbitals, overlaps and Phi from them, so that the final values printed below and
+      ! the data kept for this state belong to the orthonormal orbitals.
+      ! Not with SPIN_PURE: the orthonormalization mixes the unpaired alpha orbital with the
+      ! unpaired beta orbital, which changes the mixed determinant and its energy. The data of
+      ! the last evaluation of the optimizer are the converged ones and are kept
+      IF (.NOT. tidft_env%triplet_correction) &
+         CALL tidft_refresh_after_orthonormalization(qs_env, tidft_env)
+
       IF (unit_nr > 0) THEN
 
          WRITE (unit_nr, '()')
@@ -569,6 +578,119 @@ CONTAINS
       tidft_env%tidft_optimizer_pcg%eps_error = save_eps_scf
 
    END SUBROUTINE penalty_strength_variation
+
+! **************************************************************************************************
+!> \brief Evaluates the loss function once more after the optimization of a state has ended.
+!>        The optimizer orthonormalizes the variables after its last iteration, but the
+!>        orbitals (mat_t), their overlap sigma, its inverse and Phi that are stored for the
+!>        state come from the last evaluation before that, with orbitals that are not
+!>        orthonormal. This evaluation rebuilds the stored quantities from the orthonormal
+!>        variables. A state that is kept fixed from here on has then one consistent set of
+!>        data, and its Phi_II is one to the accuracy of the orthonormalization.
+!>        The orthonormalization does not change the occupied space of a state (except with
+!>        SPIN_PURE, for which this routine must not be called). The energy,
+!>        det(Phi) and the overlaps with the other states must therefore stay the same, and
+!>        the gradient must stay small. The changes are printed, with a warning if the energy
+!>        changes by more than 10 times the noise of the loss function or if the gradient norm
+!>        exceeds 10 times the tolerance of the optimizer
+!> \param qs_env ...
+!> \param tidft_env ...
+!> \par History
+!>       2026.12 created
+! **************************************************************************************************
+   SUBROUTINE tidft_refresh_after_orthonormalization(qs_env, tidft_env)
+
+      TYPE(qs_environment_type), POINTER                 :: qs_env
+      TYPE(tidft_env_type), INTENT(INOUT)                :: tidft_env
+
+      CHARACTER(len=*), PARAMETER :: routineN = 'tidft_refresh_after_orthonormalization'
+
+      INTEGER                                            :: first_state, handle, stateI, unit_nr
+      REAL(KIND=dp)                                      :: det_before, energy_after, &
+                                                            energy_before, eps_error, grad_norm, &
+                                                            noise
+      REAL(KIND=dp), DIMENSION(100)                      :: loss_components
+      TYPE(cp_logger_type), POINTER                      :: logger
+      TYPE(tidft_optimizer_storage_type)                 :: optimizer_storage
+
+      CALL timeset(routineN, handle)
+
+      logger => cp_get_default_logger()
+      IF (logger%para_env%mepos == logger%para_env%source) THEN
+         unit_nr = cp_logger_get_default_unit_nr(logger, local=.TRUE.)
+      ELSE
+         unit_nr = -1
+      ENDIF
+
+      first_state = 1
+      IF (tidft_env%state_by_state) first_state = tidft_env%nstates
+
+      ! values of the last evaluation of the optimizer
+      energy_before = 0.0_dp
+      DO stateI = first_state, tidft_env%nstates
+         energy_before = energy_before + tidft_env%e_states(stateI)%state_energy
+      ENDDO
+      det_before = tidft_env%det_mat_phi
+
+      CALL tidft_optimizer_allocate_storage( &
+              data_storage = optimizer_storage, &
+              nstates = tidft_env%nstates, &
+              mat_var_template = tidft_env%e_states(1)%slater_det(1)%mat_var, &
+              mat_nn_template = tidft_env%mat_s, &
+              ncols_var = tidft_env%e_states(1)%slater_det(1)%ncols_var)
+
+      ! the vectors of the penalty preconditioner are not collected here
+      tidft_env%pp_capture = .FALSE.
+      loss_components(:) = 0.0_dp
+      CALL mainvar_to_loss_and_gradient( &
+              qs_env = qs_env, &
+              tidft_env = tidft_env, &
+              loss_components_out = loss_components, &
+              gradient_out = optimizer_storage%grad, &
+              gradient_convergence_out = optimizer_storage%grad_convergence)
+      CALL tidft_env%para_env%bcast(loss_components, tidft_env%para_env%source)
+      energy_after = loss_components(1)
+
+      CALL tidft_optimizer_gradient_norm( &
+              optimizer_storage%grad_convergence, &
+              tidft_env%tidft_optimizer_pcg%which_gnorm, &
+              grad_norm, &
+              tidft_env%e_states(1)%slater_det(1)%ncols_var, &
+              metric_inv = tidft_env%mat_s_inv)
+
+      CALL tidft_optimizer_deallocate_storage( &
+              data_storage = optimizer_storage, &
+              nstates = tidft_env%nstates, &
+              ncols_var = tidft_env%e_states(1)%slater_det(1)%ncols_var)
+
+      noise = tidft_loss_function_noise(tidft_env, SUM(loss_components))
+      eps_error = tidft_env%tidft_optimizer_pcg%eps_error
+
+      IF (unit_nr > 0) THEN
+         WRITE (unit_nr, '()')
+         WRITE (unit_nr, '(T2,A)') "Evaluation with the orthonormalized orbitals of the state"
+         IF (tidft_env%loss_function_components(1)) &
+            WRITE (unit_nr, '(T2,A59,ES20.6)') "Change of the energy:", energy_after - energy_before
+         IF (tidft_env%loss_function_components(3)) &
+            WRITE (unit_nr, '(T2,A59,ES20.6)') "Change of the interstate determinant:", &
+            tidft_env%det_mat_phi - det_before
+         WRITE (unit_nr, '(T2,A59,ES20.6)') "Gradient norm:", grad_norm
+         IF (tidft_env%loss_function_components(1) .AND. &
+             ABS(energy_after - energy_before) .GT. 10.0_dp*noise) THEN
+            WRITE (unit_nr, '(T2,A,ES10.2)') &
+               "WARNING: the orthonormalization has changed the energy by more than", 10.0_dp*noise
+            CPWARN("TIDFT: the energy of a state has changed after its orthonormalization")
+         ENDIF
+         IF (grad_norm .GT. 10.0_dp*eps_error) THEN
+            WRITE (unit_nr, '(T2,A,ES10.2)') &
+               "WARNING: the gradient norm after the orthonormalization exceeds", 10.0_dp*eps_error
+            CPWARN("TIDFT: large gradient of a state after its orthonormalization")
+         ENDIF
+      ENDIF
+
+      CALL timestop(handle)
+
+   END SUBROUTINE tidft_refresh_after_orthonormalization
 
 ! **************************************************************************************************
 !> \brief Detects a sign (gauge) flip of the current state's MOs since the last dual update
@@ -668,13 +790,24 @@ CONTAINS
       TYPE(tidft_optimizer_storage_type)                 :: optimizer_storage
       CHARACTER(LEN=30)                                  :: iter_type
       INTEGER :: cg_iteration, handle,  iteration, line_search_iteration, &
-         linear_search_type, max_iter, outer_iteration, outer_max_iter, unit_nr
+         max_iter, outer_iteration, outer_max_iter, unit_nr
       LOGICAL                                            :: converged, just_started, line_search, &
                                                             outer_prepare_to_exit, &
-                                                            prepare_to_exit, reset_conjugator
-      REAL(KIND=dp) :: appr_sec_der, beta, denom, denom2, e0, e1, g0, g0sign, g1, g1sign, &
-         grad_norm, line_search_error, energy_function, next_step_size_guess, &
-         obj_function_ispin, objf_diff, objf_new, objf_old, penalty_func_new, step_size, t1, t2
+                                                            prepare_to_exit, reset_conjugator, &
+                                                            bracketed, give_up, stalled, floor_hit
+      REAL(KIND=dp) :: beta, e0, e1, g0, g1, &
+         grad_norm, energy_function, next_step_size_guess, &
+         obj_function_ispin, objf_diff, objf_new, objf_old, penalty_func_new, step_size, t1, t2, &
+         d1, d2, e_hi, e_lo, g_hi, g_lo, g_prev, t_hi, t_lo, t_new, t_prev, &
+         t_acc, t_first, g_first, k_curv, d_avail, bracket_width, e_jump, eps_e
+      ! aeph: strong-Wolfe line search: sufficient decrease c1,
+      ! aeph: trials per direction before going back to the best point
+      ! c1 = 1.0E-4 is the value recommended for the sufficient-decrease (Armijo) condition by
+      ! J. Nocedal and S. J. Wright, Numerical Optimization, 2nd ed. (Springer, 2006), Section 3.1
+      ! eps_e (Ha) is the noise of the loss function allowed in the energy tests of the line search.
+      ! It is set at the start of every search direction by tidft_loss_function_noise
+      REAL(KIND=dp), PARAMETER                           :: c1 = 1.0E-4_dp
+      INTEGER, PARAMETER                                 :: max_ls_iter = 20
       REAL(KIND=dp), DIMENSION(100)                      :: loss_components
       TYPE(cp_logger_type), POINTER                      :: logger 
 
@@ -703,9 +836,11 @@ CONTAINS
       outer_iteration = 0
       grad_norm = 0.0_dp
       penalty_func_new = 0.0_dp
-      linear_search_type = 1 ! quadratic search
-      !linear_search_type = 2 ! safe restart, no quadratic assumption, takes more steps
       energy_function = 0.0_dp
+      stalled = .FALSE.
+      e0 = 0.0_dp; e_lo = 0.0_dp; g0 = 0.0_dp ! aeph: read by the exit test
+      eps_e = 0.0_dp ! read by the exit test, set at the start of every search direction
+      e_hi = 0.0_dp; t_first = 1.0_dp; g_first = 0.0_dp
 
       DO
 
@@ -721,10 +856,13 @@ CONTAINS
          objf_new = 0.0_dp
          objf_old = 0.0_dp
          objf_diff = 0.0_dp
-         line_search_error = 0.0_dp
          t1 = m_walltime()
          next_step_size_guess = 0.0_dp
          beta = 0.0_dp
+         give_up = .FALSE.
+         t_acc = optimizer%lin_search_step_size_guess ! aeph: seed = last accepted step
+         floor_hit = .FALSE.
+         stalled = .FALSE.
 
          IF (unit_nr > 0) THEN
 
@@ -783,7 +921,7 @@ CONTAINS
                        gradient_out = optimizer_storage%grad, &
                        gradient_convergence_out = optimizer_storage%grad_convergence )
             ENDIF
-
+            CALL tidft_env%para_env%bcast(loss_components, tidft_env%para_env%source) ! aeph: determinant_local / matrix_invert_local are evaluated rank by rank
             energy_function = loss_components(1)
             penalty_func_new = loss_components(2) + loss_components(3) + loss_components(4)
             objf_new = SUM(loss_components)
@@ -797,83 +935,83 @@ CONTAINS
                     tidft_env%e_states(1)%slater_det(1)%ncols_var, &
                     metric_inv = tidft_env%mat_s_inv)
 
-            converged = (grad_norm .LE. optimizer%eps_error)
-            IF (converged .OR. (iteration .GE. max_iter)) THEN
-               prepare_to_exit = .TRUE.
+            ! aeph: floor_hit = gated noise-floor return to theta(t_lo); MAX_ITER counts directions
+            converged = (grad_norm .LE. optimizer%eps_error) .OR. floor_hit
+            IF (converged .OR. (cg_iteration .GE. max_iter)) THEN
+               ! aeph: never stop above the best point of the current line search
+               ! the orbitals are back at the best point after a noise-floor return: this evaluation
+               ! ends the state whatever its energy, which is not reproducible below the noise
+               IF (iteration .EQ. 0 .OR. objf_new .LE. e_lo + eps_e .OR. floor_hit .OR. &
+                   (converged .AND. objf_new .LE. e0 + eps_e)) prepare_to_exit = .TRUE.
             ENDIF
 
             ! it is not time to exit just yet
             IF (.NOT. prepare_to_exit) THEN
 
-               ! check the gradient along the step direction
-               ! and decide whether to switch to the line-search mode
-               ! do not do this in the first iteration
+               ! STEP 7: classify the trial point t = next_step_size_guess along the step
+               ! aeph: strong-Wolfe line search 
                IF (iteration .NE. 0) THEN
 
-                  ! enforce at least one line search
-                  ! without even checking the error
-                  IF (.NOT. line_search) THEN
+                  IF (give_up) THEN
 
-                     line_search = .TRUE.
-                     line_search_iteration = line_search_iteration + 1
+                     ! the last line search went back to its best point: new direction from here
+                     give_up = .FALSE.
+                     reset_conjugator = .TRUE.
+                     t_acc = optimizer%lin_search_step_size_guess
+                     line_search = .FALSE.
+                     line_search_iteration = 0
 
                   ELSE
 
-                     ! check the line-search error and decide whether to
-                     ! change the direction
-                     line_search_error = 0.0_dp
-                     denom = 0.0_dp
-                     denom2 = 0.0_dp
-
-                     ! STEP 7: Line-search error
-                     ! add g_phi and g_I by modifying the function tidft_optimizer_mainvar_dot
+                     e1 = objf_new
+                     g1 = 0.0_dp
                      CALL tidft_optimizer_mainvar_dot( &
                              mat_left = optimizer_storage%grad, &
                              mat_right = optimizer_storage%step, &
                              mat_left_covariant = .TRUE., &
                              mat_right_covariant = .FALSE., &
-                             dot_product = line_search_error, &
+                             dot_product = g1, &
                              ncols_var = tidft_env%e_states(1)%slater_det(1)%ncols_var)
 
-                     CALL tidft_optimizer_mainvar_dot( &
-                             mat_left = optimizer_storage%grad, &
-                             mat_right = optimizer_storage%grad, &
-                             mat_left_covariant = .TRUE., &
-                             mat_right_covariant = .TRUE., &
-                             metric_inv = tidft_env%mat_s_inv, &
-                             dot_product = denom, &
-                             ncols_var = tidft_env%e_states(1)%slater_det(1)%ncols_var)
-
-                     CALL tidft_optimizer_mainvar_dot( &
-                             mat_left = optimizer_storage%step, &
-                             mat_right = optimizer_storage%step, &
-                             mat_left_covariant = .FALSE., &
-                             mat_right_covariant = .FALSE., &
-                             metric = tidft_env%mat_s, &
-                             dot_product = denom2, &
-                             ncols_var = tidft_env%e_states(1)%slater_det(1)%ncols_var)
-
-                     !DO ispin = 1, nspins
-
-                     !   CALL dbcsr_dot(nlmo_env%grad(ispin), step(ispin), tempreal)
-                     !   line_search_error = line_search_error + tempreal
-                     !   CALL dbcsr_dot(nlmo_env%grad(ispin), nlmo_env%grad(ispin), tempreal)
-                     !   denom = denom + tempreal
-                     !   CALL dbcsr_dot(step(ispin), step(ispin), tempreal)
-                     !   denom2 = denom2 + tempreal
-
-                     !ENDDO ! ispin
-
-                     ! cosine of the angle between the step and grad
-                     ! (must be close to zero at convergence)
-                     line_search_error = line_search_error/SQRT(denom)/SQRT(denom2)
-
-                     IF (ABS(line_search_error) .GT. optimizer%lin_search_eps_error) THEN
-                        line_search = .TRUE.
-                        line_search_iteration = line_search_iteration + 1
-                     ELSE
+                     line_search = .TRUE.
+                     line_search_iteration = line_search_iteration + 1
+                     IF (line_search_iteration .EQ. 1) t_first = next_step_size_guess
+                     IF (line_search_iteration .EQ. 1) g_first = g1
+                     ! aeph: Armijo point whose slope points back to t_lo is the upper end even when
+                     ! E(t) < e_lo (EPS_FILTER steps in E can exceed eps_e) from ls_update
+                     IF (.NOT. (e1 .LE. e0 + c1*next_step_size_guess*g0 + eps_e) .OR. &
+                         .NOT. (e1 .LE. e_lo + eps_e) .OR. (g1 .NE. g1) .OR. &
+                         (g1*(next_step_size_guess - t_lo) .GE. 0.0_dp .AND. &
+                          ABS(g1) .GT. optimizer%lin_search_eps_error*ABS(g0))) THEN
+                        t_hi = next_step_size_guess
+                        e_hi = e1
+                        g_hi = g1
+                        bracketed = .TRUE.
+                     ELSE IF (ABS(g1) .LE. optimizer%lin_search_eps_error*ABS(g0)) THEN
+                        ! strong Wolfe: accept t
                         line_search = .FALSE.
                         line_search_iteration = 0
+                        t_acc = next_step_size_guess
+                     ELSE
+                        ! aeph: sufficient decrease and still downhill (g1 < 0, t > t_lo): t becomes the lower end
+                        t_prev = t_lo
+                        g_prev = g_lo
+                        t_lo = next_step_size_guess
+                        e_lo = e1
+                        g_lo = g1
+                     ENDIF
+                     give_up = line_search .AND. (line_search_iteration .GE. max_ls_iter)
+                     ! aeph: energy step, not a minimum: the slope is negative at both ends of the bracket.
+                     ! The rise must be of the size of the noise. A larger rise is a real barrier with
+                     ! a minimum before it, and the interpolation continues. It continues also if
+                     ! nothing has been gained yet: the noise-floor test needs a narrow bracket
+                     IF (line_search .AND. bracketed .AND. t_lo .GT. 0.0_dp .AND. &
+                         g_hi .LT. -optimizer%lin_search_eps_error*ABS(g0) .AND. &
+                         e_hi - e_lo .LE. 10.0_dp*eps_e .AND. e0 - e_lo .GT. eps_e) give_up = .TRUE.
+
+                     IF (unit_nr > 0) THEN
+                        WRITE (unit_nr, '(T2,A9,I6,ES13.5,ES16.8,2ES13.5,2L3,ES10.2)') "LS-WOLFE:", &
+                           iteration, next_step_size_guess, e1 - e0, g0, g1, line_search, give_up, eps_e
                      ENDIF
 
                   ENDIF
@@ -967,6 +1105,8 @@ CONTAINS
                   ! we have only E and grad from the current step
                   ! it is not enough to compute step_size - just guess it
                   e0 = objf_new
+                  ! noise of the loss function at the starting point of this direction
+                  eps_e = tidft_loss_function_noise(tidft_env, objf_new)
                   g0 = 0.0_dp
                   CALL tidft_optimizer_mainvar_dot( &
                           mat_left = optimizer_storage%grad, &
@@ -975,83 +1115,102 @@ CONTAINS
                           mat_right_covariant = .FALSE., &
                           dot_product = g0, &
                           ncols_var = tidft_env%e_states(1)%slater_det(1)%ncols_var)
-                  !DO ispin = 1, nspins
-                  !   CALL dbcsr_dot(nlmo_env%grad(ispin), step(ispin), tempreal)
-                  !   g0 = g0 + tempreal
-                  !ENDDO ! ispin
-                  g0sign = SIGN(1.0_dp, g0) ! sign of g0
-                  IF (linear_search_type .EQ. 1) THEN ! this is quadratic LS
-                     IF (iteration .EQ. 0) THEN
-                        step_size = optimizer%lin_search_step_size_guess
-                     ELSE
-                        IF (next_step_size_guess .LE. 0.0_dp) THEN
-                           step_size = optimizer%lin_search_step_size_guess
-                        ELSE
-                           ! take the last value
-                           ! CINDY: modification-trust previous step, confident to make more aggressive step
-                           !step_size = next_step_size_guess*1.05_dp
-                           ! CHANGE BACK TO PREVIOUS SETTING BELOW AFTER THE O3 TEST
-                           step_size = optimizer%lin_search_step_size_guess
-                        ENDIF
-                     ENDIF
-                  ELSE IF (linear_search_type .EQ. 2) THEN ! this is cautious LS
-                     ! this LS type is designed not to trust quadratic appr
-                     ! so it always restarts from a safe step size
-                     step_size = optimizer%lin_search_step_size_guess
+                  ! aeph: the direction must go downhill, otherwise restart from -P^-1.g
+                  IF (g0 .GE. 0.0_dp) THEN
+                     IF (unit_nr > 0) WRITE (unit_nr, '(T2,A)') "Re-setting conjugator to zero: uphill direction"
+                     CALL tidft_optimizer_mainvar_copy( &
+                             optimizer_storage%step, &
+                             optimizer_storage%prev_minus_prec_grad, &
+                             ncols_var = tidft_env%e_states(1)%slater_det(1)%ncols_var)
+                     beta = 0.0_dp
+                     CALL tidft_optimizer_mainvar_dot( &
+                             mat_left = optimizer_storage%grad, &
+                             mat_right = optimizer_storage%step, &
+                             mat_left_covariant = .TRUE., &
+                             mat_right_covariant = .FALSE., &
+                             dot_product = g0, &
+                             ncols_var = tidft_env%e_states(1)%slater_det(1)%ncols_var)
                   ENDIF
-                  !IF (unit_nr > 0) THEN
-                  IF (.FALSE.) THEN
-                     WRITE (unit_nr, '(T2,A12,A5,4A14)') " ", " ", "Line position", "Line function", &
-                        "Line grad", "Next step"
-                     WRITE (unit_nr, '(T2,A12,I5,4F14.4)') "Line search", cg_iteration, &
-                        0.0_dp, e0, g0, step_size
+                  step_size = t_acc
+                  IF (g0 .GE. 0.0_dp) THEN
+                     ! the preconditioned gradient itself is not downhill: stop
+                     IF (unit_nr > 0) WRITE (unit_nr, '(T2,A)') "Line search stalled: -P^-1.g is not downhill"
+                     stalled = .TRUE.
+                     prepare_to_exit = .TRUE.
+                     step_size = 0.0_dp
                   ENDIF
+                  t_lo = 0.0_dp
+                  e_lo = e0
+                  g_lo = g0
+                  t_hi = 0.0_dp
+                  e_hi = e0
+                  g_hi = g0
+                  t_prev = 0.0_dp
+                  g_prev = g0
+                  bracketed = .FALSE.
                   next_step_size_guess = step_size
                ELSE ! this is not the first line search
-                  e1 = objf_new
-                  g1 = 0.0_dp
-                  CALL tidft_optimizer_mainvar_dot( &
-                          mat_left = optimizer_storage%grad, &
-                          mat_right = optimizer_storage%step, &
-                          mat_left_covariant = .TRUE., &
-                          mat_right_covariant = .FALSE., &
-                          dot_product = g1, &
-                          ncols_var = tidft_env%e_states(1)%slater_det(1)%ncols_var)
-                  !DO ispin = 1, nspins
-                  !   CALL dbcsr_dot(nlmo_env%grad(ispin), step(ispin), tempreal)
-                  !   g1 = g1 + tempreal
-                  !ENDDO ! ispin
-                  g1sign = SIGN(1.0_dp, g1) ! sign of g1
-                  IF (linear_search_type .EQ. 1) THEN
-                     ! we have accumulated some points along this direction
-                     ! use only the most recent g0 (quadratic approximation)
-                     appr_sec_der = (g1 - g0)/step_size
-                     !IF (unit_nr > 0) THEN
-                     !   WRITE (unit_nr, '(A2,7F12.5)') &
-                     !      "DT", e0, e1, g0, g1, appr_sec_der, step_size, -g1/appr_sec_der
-                     !ENDIF
-                     step_size = -g1/appr_sec_der
-                  ELSE IF (linear_search_type .EQ. 2) THEN
-                     ! alternative method for finding step size
-                     ! do not use quadratic approximation, only gradient signs
-                     IF (g1sign .NE. g0sign) THEN
-                        step_size = -step_size/2.0; 
-                     ELSE
-                        step_size = step_size*1.5; 
+                  IF (give_up) THEN
+                     ! no strong-Wolfe point in max_ls_iter trials, or an energy step: go back to the best point
+                     bracket_width = HUGE(1.0_dp)
+                     IF (bracketed) bracket_width = ABS(t_hi - t_lo)
+                     e_jump = e_hi - e_lo
+                     ! the upper end is the best point if it passed the Armijo test with a lower
+                     ! energy than the lower end (it is the upper end only because its slope is positive)
+                     IF (bracketed .AND. e_hi .LT. e_lo .AND. &
+                         e_hi .LE. e0 + c1*t_hi*g0 + eps_e) THEN
+                        t_lo = t_hi
+                        e_lo = e_hi
+                        g_lo = g_hi
                      ENDIF
+                     t_new = t_lo
+                     ! the energy at the best point is not below the starting energy by more than the noise
+                     IF (.NOT. (e0 - e_lo .GT. eps_e) .AND. beta .EQ. 0.0_dp) THEN
+                        ! aeph: largest decrease the slopes allow (first trial) against the energy jump of the bracket
+                        k_curv = (g_first - g0)/t_first
+                        d_avail = -g0*t_first
+                        IF (k_curv .GT. 0.0_dp) d_avail = g0*g0/(2.0_dp*k_curv)
+                        ! the energy jump is noise only if it persists in a bracket much narrower than
+                        ! the first trial; in a wide bracket it can be a real rise of the energy
+                        IF (ABS(e_jump) .LT. HUGE(1.0_dp) .AND. &
+                            bracket_width .LE. 1.0E-3_dp*ABS(t_first) .AND. &
+                            d_avail .LE. 10.0_dp*MAX(eps_e, ABS(e_jump)) .AND. &
+                            grad_norm .LE. 10.0_dp*optimizer%eps_error) THEN
+                           ! aeph: theta returns to t_lo; the next evaluation there ends the state
+                           floor_hit = .TRUE.
+                           IF (unit_nr > 0) WRITE (unit_nr, '(T2,A,3ES11.3)') &
+                              "Line search at noise floor (available dE, E jump, |g|):", d_avail, e_jump, grad_norm
+                           CPWARN("TIDFT state ended at the energy noise floor (EPS_FILTER steps)")
+                        ELSE
+                           IF (unit_nr > 0) WRITE (unit_nr, '(T2,A,3ES11.3)') &
+                              "Line search stalled: no decrease along -P^-1.g (available dE, E jump, |g|):", &
+                              d_avail, e_jump, grad_norm
+                           stalled = .TRUE.
+                           prepare_to_exit = .TRUE.
+                        ENDIF
+                     ENDIF
+                  ELSE IF (bracketed) THEN
+                     ! cubic interpolation from energies and slopes at both ends, bisection otherwise
+                     t_new = 0.5_dp*(t_lo + t_hi)
+                     d1 = g_lo + g_hi - 3.0_dp*(e_lo - e_hi)/(t_lo - t_hi)
+                     d2 = d1*d1 - g_lo*g_hi
+                     IF (d2 .GE. 0.0_dp) THEN
+                        d2 = SIGN(SQRT(d2), t_hi - t_lo)
+                        IF (ABS(g_hi - g_lo + 2.0_dp*d2) .GT. 0.0_dp) THEN
+                           t_new = t_hi - (t_hi - t_lo)*(g_hi + d2 - d1)/(g_hi - g_lo + 2.0_dp*d2)
+                           ! keep the trial inside the middle 80% of the bracket
+                           IF (ABS(t_new - t_lo) .LT. 0.1_dp*ABS(t_hi - t_lo) .OR. &
+                               ABS(t_new - t_hi) .LT. 0.1_dp*ABS(t_hi - t_lo) .OR. &
+                               (t_new - t_lo)*(t_new - t_hi) .GT. 0.0_dp) t_new = 0.5_dp*(t_lo + t_hi)
+                        ENDIF
+                     ENDIF
+                  ELSE
+                     ! not bracketed yet: secant of the slope, at most 10x per trial; 4x if the slope does not rise
+                     t_new = 4.0_dp*t_lo
+                     IF (g_lo .GT. g_prev) t_new = MIN(10.0_dp*t_lo, t_lo - g_lo*(t_lo - t_prev)/(g_lo - g_prev))
                   ENDIF
-                  ! end alternative LS types
-                  !IF (unit_nr > 0) THEN
-                  IF (.FALSE.) THEN
-                     WRITE (unit_nr, '(T2,A12,A5,4A14)') " ", " ", "Line position", "Line function", &
-                        "Line grad", "Next step"
-                     WRITE (unit_nr, '(T2,A12,I5,4F14.4)') "Line search", cg_iteration, &
-                        next_step_size_guess, e1, g1, step_size
-                  ENDIF
-                  e0 = e1
-                  g0 = g1
-                  g0sign = g1sign
-                  next_step_size_guess = next_step_size_guess + step_size
+                  step_size = t_new - next_step_size_guess
+                  next_step_size_guess = t_new
                ENDIF
 
                ! STEP 12: Update theta
@@ -1097,8 +1256,19 @@ CONTAINS
             CALL tidft_mainvar_orthonormalize(tidft_env)
          ENDIF
 
+         IF (stalled) converged = .FALSE.
          IF (converged .OR. (outer_iteration .GE. outer_max_iter)) THEN
             outer_prepare_to_exit = .TRUE.
+         ENDIF
+         ! A stalled line search restarts the outer loop: the orbitals are orthonormalized and the
+         ! preconditioners are rebuilt. A stall in the first direction after a restart ends the
+         ! state, because one more restart would start from the same point
+         IF (stalled) THEN
+            IF (outer_iteration .GT. 0 .AND. cg_iteration .LE. 1) THEN
+               outer_prepare_to_exit = .TRUE.
+            ELSE IF (unit_nr > 0 .AND. .NOT. outer_prepare_to_exit) THEN
+               WRITE (unit_nr, '(T2,A)') "Line search stalled: restarting the outer loop"
+            ENDIF
          ENDIF
 
          outer_iteration = outer_iteration + 1
@@ -1119,6 +1289,46 @@ CONTAINS
       CALL timestop(handle)
 
    END SUBROUTINE tidft_optimize_pcg
+
+! **************************************************************************************************
+!> \brief Estimates the noise of the loss function (Ha). The line search of the PCG optimizer
+!>        allows this much in its energy tests. Two sources are counted.
+!>        1. EPS_FILTER. Matrix blocks smaller than EPS_FILTER are dropped from the density
+!>           matrix, so the energy changes in steps. An error of EPS_FILTER in the density
+!>           matrix changes the energy by EPS_FILTER times an energy scale. The scale is
+!>           empirical (noise_e_scale): steps of 1 to 12 times EPS_FILTER (in Ha) were measured
+!>           in the benchmark of 19 molecules. The penalty and the multiplier term have no such
+!>           steps because the overlaps of the states are not filtered
+!>        2. Rounding. The energy is known to a few units of machine precision times |E| and
+!>           the penalty -C_P*ln(det(Phi)) to a few units of machine precision times C_P. In
+!>           the same benchmark the measured noise of the penalty was 2 to 5 times EPSILON*C_P
+!> \param tidft_env ...
+!> \param loss value of the loss function at the current point
+!> \return noise of the loss function, Ha
+!> \par History
+!>       2026.12 created
+! **************************************************************************************************
+   FUNCTION tidft_loss_function_noise(tidft_env, loss) RESULT(noise)
+
+      TYPE(tidft_env_type), INTENT(IN)                   :: tidft_env
+      REAL(KIND=dp), INTENT(IN)                          :: loss
+      REAL(KIND=dp)                                      :: noise
+
+      ! energy change per unit error of the density matrix, Ha
+      REAL(KIND=dp), PARAMETER                           :: noise_e_scale = 10.0_dp
+      ! safety factor of the rounding term
+      REAL(KIND=dp), PARAMETER                           :: noise_round_factor = 10.0_dp
+
+      REAL(KIND=dp)                                      :: c_p
+
+      c_p = 0.0_dp
+      IF (tidft_env%loss_function_components(3) .AND. tidft_env%nstates .GT. 1) &
+         c_p = ABS(tidft_env%interstate_nonorthogonality_penalty_coeff)
+
+      noise = tidft_env%eps_filter*noise_e_scale + &
+              noise_round_factor*EPSILON(1.0_dp)*(ABS(loss) + c_p)
+
+   END FUNCTION tidft_loss_function_noise
 
 ! **************************************************************************************************
 !> \brief Use main variable to compute MOs, DMs, KSs, energy and energy gradients
@@ -1167,7 +1377,7 @@ CONTAINS
                                                             determinant_spd, &
                                                             multiplier_term, g_IJ, &
                                                             mult_pair_factor, mult_self_factor, &
-                                                            pp_coef, pp_s
+                                                            pp_coef, pp_s, spin_factor
       INTEGER                                            :: pp_ipair, pp_iside
       TYPE(cp_logger_type), POINTER                      :: logger
       TYPE(dbcsr_distribution_type)                      :: dist
@@ -1588,8 +1798,11 @@ CONTAINS
                idet = 1
             ENDIF
 
-            ! RZK-WARNING: for nspins = 1 should the terms be multiplied
-            ! by 2 for consistency? are gradients multiplied by 2?
+            ! With nspins = 1 the loop below visits one spin channel, but the term belongs to both:
+            ! gradVAR_scale_split_increment multiplies its gradient by 2. The value needs the same
+            ! factor, because the line search compares changes of the value with the slope
+            spin_factor = 1.0_dp
+            IF (nspins .EQ. 1) spin_factor = 2.0_dp
             tidft_env%omega_intra(stateI, :) = 0.0_dp
             DO ispin = 1, nspins
 
@@ -1597,8 +1810,17 @@ CONTAINS
 
                IF ( nmos_stateI .GT. 0) THEN
 
-                  ! compute sigma unless it is already computed with the energy
-                  IF (.NOT.energy_component) THEN
+                  ! compute sigma unless it is already computed with the energy.
+                  ! The interstate term multiplies the errors of sigma by the penalty strength,
+                  ! so with this term sigma is computed again, without the filter
+                  IF (interstate_penalty_component) THEN
+                     CALL get_overlap(bra=tidft_env%e_states(stateI)%slater_det(idet)%mat_t(ispin), &
+                                      ket=tidft_env%e_states(stateI)%slater_det(idet)%mat_t(ispin), &
+                                      overlap=tidft_env%mat_sigma(stateI,stateI,idet,ispin), &
+                                      metric=tidft_env%mat_s, &
+                                      retain_overlap_sparsity=.FALSE., &
+                                      eps_filter=0.0_dp)
+                  ELSE IF (.NOT.energy_component) THEN
                      CALL get_overlap(bra=tidft_env%e_states(stateI)%slater_det(idet)%mat_t(ispin), &
                                       ket=tidft_env%e_states(stateI)%slater_det(idet)%mat_t(ispin), &
                                       overlap=tidft_env%mat_sigma(stateI,stateI,idet,ispin), &
@@ -1661,12 +1883,12 @@ CONTAINS
                      - ( LOG(tidft_env%mat_phi_spin(stateI,stateI,ispin)) - LOG(DetDiagonalSigma) )
 
                   intrastate_nonorthogonality_penalty = intrastate_nonorthogonality_penalty + &
-                     tidft_env%intrastate_nonorthogonality_penalty_coeff(stateI) * &
+                     spin_factor * tidft_env%intrastate_nonorthogonality_penalty_coeff(stateI) * &
                      tidft_env%omega_intra(stateI, ispin)
 
                   ! Save each component of the gradient wrt to the INTRAstate penalty stregth
                   tidft_env%grad_wrt_penalty_coeff(stateI) = tidft_env%grad_wrt_penalty_coeff(stateI) + &
-                     tidft_env%omega_intra(stateI, ispin)
+                     spin_factor * tidft_env%omega_intra(stateI, ispin)
 
                ENDIF ! zero MOs for state I
 
@@ -1707,15 +1929,21 @@ CONTAINS
 
                         IF ( nmos_stateJ .GT. 0) THEN
 
-                           ! skip the (I,I) overlap if it has been computed with energy or intrastate
-                           not_evaluated = .NOT. (energy_component .OR. intrastate_penalty_component)
+                           ! The overlaps of the states are not filtered: their errors are multiplied
+                           ! by the penalty strength, and they are small matrices (occupied by occupied)
+                           ! that go to dense determinants and adjugates.
+                           ! Skip the (I,I) overlap if the intrastate term has computed it. The (I,I)
+                           ! overlap that comes with the energy is filtered, so it is computed again
+                           ! for the states being optimized
+                           not_evaluated = (.NOT. intrastate_penalty_component) .AND. &
+                                           ((.NOT. energy_component) .OR. stateI .GE. first_state)
                            IF ( stateI.NE.stateJ .OR. not_evaluated ) THEN
                               CALL get_overlap(bra=tidft_env%e_states(stateI)%slater_det(idet)%mat_t(ispin), &
                                                ket=tidft_env%e_states(stateJ)%slater_det(idet)%mat_t(ispin), &
                                                overlap=tidft_env%mat_sigma(stateI,stateJ,idet,ispin), &
                                                metric=tidft_env%mat_s, &
                                                retain_overlap_sparsity=.FALSE., &
-                                               eps_filter=tidft_env%eps_filter)
+                                               eps_filter=0.0_dp)
                               !CALL dbcsr_print(tidft_env%mat_sigma(stateI,stateJ,idet,ispin))
                            ENDIF
                            ! compute the determinant and save it to the Phi matrix
@@ -1757,6 +1985,10 @@ CONTAINS
             DetDiagonalPhi = DetDiagonalPhi * tidft_env%mat_phi(ivar,ivar)
          ENDDO
          CALL determinant_local(tidft_env%mat_phi, tidft_env%det_mat_phi, nstates)
+         ! Every rank calls LAPACK separately and the last digits may differ. The convergence
+         ! thresholds and the exit tests depend on det(Phi) and on Phi^-1 (below), so all ranks
+         ! use the values of the source rank. Otherwise they could leave a loop at different times
+         CALL tidft_env%para_env%bcast(tidft_env%det_mat_phi, tidft_env%para_env%source)
          tidft_env%det_mat_phi = tidft_env%det_mat_phi/DetDiagonalPhi
          
          ! aeph: abort if det(Phi) LE 0.0
@@ -1790,6 +2022,7 @@ CONTAINS
          ! Phi^-1 is needed by the gradient and by the multiplier term
          tidft_env%mat_phi_inv(:,:)=tidft_env%mat_phi(:,:)
          CALL matrix_invert_local(tidft_env%mat_phi_inv, nstates)
+         CALL tidft_env%para_env%bcast(tidft_env%mat_phi_inv, tidft_env%para_env%source)
 
          ! Signed-overlap multiplier term for the current state I = nstates
          !   SUM_J mu_J * g_IJ,  g_IJ = Phi_IJ / SQRT(Phi_II * Phi_JJ)
@@ -1927,7 +2160,10 @@ CONTAINS
                   ! This means compute for triplet_correction==.FALSE. .OR. idet.EQ.2
                   IF (energy_component .OR. (.NOT.tidft_env%triplet_correction) .OR. idet.EQ.2 ) THEN
 
-                     IF (.NOT.energy_component) THEN
+                     ! The inverse that comes with the energy is filtered at EPS_FILTER. The interstate
+                     ! term multiplies it by -2*lambda_eff, so it is recomputed here without the filter
+                     ! from the overlap of the state, which is not filtered either with this term
+                     IF ((.NOT.energy_component) .OR. interstate_penalty_component) THEN
                      !invert using cholesky for dense matrices
                         CALL dbcsr_copy(tidft_env%mat_sigma_inv(stateI,idet,ispin), &
                                 tidft_env%mat_sigma(stateI,stateI,idet,ispin))
@@ -1939,7 +2175,7 @@ CONTAINS
                                 blacs_env=tidft_env%blacs_env, &
                                 upper_to_full=.TRUE.)
                         CALL dbcsr_filter(tidft_env%mat_sigma_inv(stateI,idet,ispin), &
-                                tidft_env%eps_filter)
+                                0.0_dp) ! aeph B2: no absolute filter before the lambda scale
                      ENDIF
 
                      ! T.siginv
@@ -1947,14 +2183,14 @@ CONTAINS
                              tidft_env%e_states(stateI)%slater_det(idet)%mat_t(ispin), &
                              tidft_env%mat_sigma_inv(stateI,idet,ispin), &
                              0.0_dp, tempNO1, &
-                             filter_eps=tidft_env%eps_filter)
+                             filter_eps=0.0_dp) ! aeph B2
 
                      ! S.Tsiginv
                      CALL dbcsr_multiply("N", "N", 1.0_dp, &
                              tidft_env%mat_s, &
                              tempNO1, &
                              0.0_dp, STsiginv, &
-                             filter_eps=tidft_env%eps_filter)
+                             filter_eps=0.0_dp) ! aeph B2
 
                   ENDIF
 
@@ -2121,12 +2357,13 @@ CONTAINS
                         CALL dbcsr_set_diag(tempOO1, diagonal)
                         CALL dbcsr_filter(tempOO1, tidft_env%eps_filter)
                         DEALLOCATE(diagonal)
-                        ! S.T
+                        ! S.T (not filtered: the interstate term below uses it for J = I
+                        ! and multiplies it by -2*lambda_eff)
                         CALL dbcsr_multiply("N", "N", 1.0_dp, &
                                 tidft_env%mat_s, &
                                 tidft_env%e_states(stateI)%slater_det(idet)%mat_t(ispin), &
                                 0.0_dp, ST, &
-                                filter_eps=tidft_env%eps_filter)
+                                filter_eps=0.0_dp)
                         ! G = G - ST.d^(-1)
                         CALL dbcsr_multiply("N", "N", -1.0_dp, &
                                 ST, &
@@ -2243,7 +2480,7 @@ CONTAINS
                                             tidft_env%mat_s, &
                                             tidft_env%e_states(stateJ)%slater_det(idet)%mat_t(ispin), &
                                             0.0_dp, tempNO2, &
-                                            filter_eps=tidft_env%eps_filter)
+                                            filter_eps=0.0_dp) ! aeph B2
                                  ELSE
                                     CALL dbcsr_copy(tempNO2,ST)
                                  ENDIF
@@ -2294,7 +2531,7 @@ CONTAINS
                                          tempNO2, &
                                          tempOO2, &
                                          1.0_dp, mat_g_inter(stateI, ispin), &
-                                         filter_eps=tidft_env%eps_filter)
+                                         filter_eps=0.0_dp) ! aeph B2
                                  CALL dbcsr_release(tempNO2)
                               ENDIF ! only triplet determinant is used in the penalty
                               CALL dbcsr_release(tempOO2)
@@ -2748,6 +2985,19 @@ CONTAINS
 
          ENDDO ! ivar
       ENDDO ! stateI
+
+      ! the last displacement is still in the environment: put the variables back and evaluate
+      ! once more, so that the stored orbitals, overlaps, Phi and energies belong to them
+      CALL tidft_optimizer_mainvar_copy_to_env( &
+              tidft_env, &
+              mat_x0)
+      loss(:) = 0.0_dp
+      CALL mainvar_to_loss_and_gradient( &
+              qs_env = qs_env, &
+              tidft_env = tidft_env, &
+              loss_components_out = loss, &
+              gradient_out = grad, &
+              silent = .TRUE.)
 
       IF (unit_nr > 0) THEN
          WRITE(*,*)

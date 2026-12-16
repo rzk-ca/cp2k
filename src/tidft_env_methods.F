@@ -401,6 +401,17 @@ CONTAINS
       tidft_env%triplet_correction = .FALSE.
       IF (tidft_env%spin_pure) THEN
          IF ( tidft_env%desired_multip.EQ.1 .AND. tidft_env%unpairings.EQ.1 ) THEN
+            ! The two-determinant method, E = 2*E(mixed) - E(triplet), is switched off until it is
+            ! fixed. Its energy is the intended one only while the unpaired alpha and beta orbitals
+            ! of the mixed determinant are orthogonal. The optimizer does not keep them so: they
+            ! overlap as soon as both pick up a component in the space of the pairs, and the energy
+            ! can then fall below the ground state. The orthonormalization of the variables also
+            ! mixes the two unpaired orbitals, which changes the mixed determinant.
+            ! Remove this stop together with the fix; the statement after it is kept for that
+            CALL cp_abort(__LOCATION__, &
+                          "SPIN_PURE for open-shell singlets (two determinants, MAX_UNPAIR 1) is "// &
+                          "switched off: its energy is not reliable and the fixes are not yet "// &
+                          "implemented. Use SPIN_PURE F to run one-determinant ROKS")
             tidft_env%triplet_correction = .TRUE.
          ELSE IF ( tidft_env%unpairings.EQ.0 ) THEN
             tidft_env%triplet_correction = .FALSE.
