@@ -1117,8 +1117,13 @@ CONTAINS
                         g_lo = g1
                      ENDIF
                      give_up = line_search .AND. (line_search_iteration .GE. max_ls_iter)
+                     ! aeph: energy step, not a minimum: the slope is negative at both ends of the bracket.
+                     ! The rise must be of the size of the noise. A larger rise is a real barrier with
+                     ! a minimum before it, and the interpolation continues. It continues also if
+                     ! nothing has been gained yet: the noise-floor test needs a narrow bracket
                      IF (line_search .AND. bracketed .AND. t_lo .GT. 0.0_dp .AND. &
-                         g_hi .LT. -optimizer%lin_search_eps_error*ABS(g0)) give_up = .TRUE. ! aeph: energy step, not a minimum
+                         g_hi .LT. -optimizer%lin_search_eps_error*ABS(g0) .AND. &
+                         e_hi - e_lo .LE. 10.0_dp*eps_e .AND. e0 - e_lo .GT. eps_e) give_up = .TRUE.
 
                      IF (unit_nr > 0) THEN
                         WRITE (unit_nr, '(T2,A9,I6,ES13.5,ES16.8,2ES13.5,2L3,ES10.2)') "LS-WOLFE:", &
@@ -1262,7 +1267,7 @@ CONTAINS
                   next_step_size_guess = step_size
                ELSE ! this is not the first line search
                   IF (give_up) THEN
-                     ! no strong-Wolfe point in max_ls_iter trials: go back to the best point
+                     ! no strong-Wolfe point in max_ls_iter trials, or an energy step: go back to the best point
                      bracket_width = HUGE(1.0_dp)
                      IF (bracketed) bracket_width = ABS(t_hi - t_lo)
                      e_jump = e_hi - e_lo
