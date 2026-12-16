@@ -635,8 +635,12 @@ CONTAINS
 
       ! The optimizer has orthonormalized the variables after its last iteration. Rebuild the
       ! stored orbitals, overlaps and Phi from them, so that the final values printed below and
-      ! the data kept for this state belong to the orthonormal orbitals
-      CALL tidft_refresh_after_orthonormalization(qs_env, tidft_env)
+      ! the data kept for this state belong to the orthonormal orbitals.
+      ! Not with SPIN_PURE: the orthonormalization mixes the unpaired alpha orbital with the
+      ! unpaired beta orbital, which changes the mixed determinant and its energy. The data of
+      ! the last evaluation of the optimizer are the converged ones and are kept
+      IF (.NOT. tidft_env%triplet_correction) &
+         CALL tidft_refresh_after_orthonormalization(qs_env, tidft_env)
 
       IF (unit_nr > 0) THEN
 
@@ -703,7 +707,8 @@ CONTAINS
 !>        orthonormal. This evaluation rebuilds the stored quantities from the orthonormal
 !>        variables. A state that is kept fixed from here on has then one consistent set of
 !>        data, and its Phi_II is one to the accuracy of the orthonormalization.
-!>        The orthonormalization does not change the occupied space of a state. The energy,
+!>        The orthonormalization does not change the occupied space of a state (except with
+!>        SPIN_PURE, for which this routine must not be called). The energy,
 !>        det(Phi) and the overlaps with the other states must therefore stay the same, and
 !>        the gradient must stay small. The changes are printed, with a warning if the energy
 !>        changes by more than 10 times the noise of the loss function or if the gradient norm

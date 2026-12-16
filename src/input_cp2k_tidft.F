@@ -109,7 +109,11 @@ CONTAINS
       CALL keyword_release(keyword)
 
       CALL keyword_create(keyword, __LOCATION__, name="SPIN_PURE", &
-                          description="Obtain spin pure electronic states.", &
+                          description="Obtain spin pure electronic states. For open-shell singlets "// &
+                          "(ROKS, multiplicity 1, MAX_UNPAIR 1) this is the two-determinant method "// &
+                          "with the energy 2*E(mixed) - E(triplet). It is switched off at present: "// &
+                          "such a run stops at the start, because the fixes of this method are not "// &
+                          "yet implemented.", &
                           usage="SPIN_PURE .TRUE.", default_l_val=.FALSE., &
                           lone_keyword_l_val=.TRUE.)
       CALL section_add_keyword(section, keyword)
